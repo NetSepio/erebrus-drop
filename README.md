@@ -1,6 +1,6 @@
 # Erebrus Drop
 
-Current version: `1.1.0+11`
+Current version: `1.1.1+12`
 
 Erebrus Drop is a local-first file and text sharing app for nearby devices. A
 phone can create a temporary Drop Room on the current Wi-Fi network or hotspot,
@@ -47,7 +47,11 @@ or cloud upload.
   `REDDIT_CLIENT_ID` to use Reddit's official app-only OAuth instead.
 - `integration_test/media_grab_test.dart` exercises the full pipeline on a device (network).
 
-## What's New in 1.1.0+11
+## What's New in 1.1.1+12
+
+- **Smaller, obfuscated Android builds** — release builds now run R8 code and resource shrinking, which Google Play requires for its DEX obfuscation threshold. The release APK drops from 62.8 MB to 57.2 MB. Play Console receives the R8 mapping file inside the App Bundle, so crash reports stay readable.
+
+### Previously in 1.1.0+11
 
 - **Phone-friendly browser room** — on phones the browser client now has a bottom tab bar, a one-tap **Upload** button that opens the file picker directly (no separate "choose, then upload" step), a per-file queue with **Cancel**, and a free-space chip in the header. Rows show type and size, tapping a file selects it, and a **Save** bar downloads the selection. Desktop browsers can drop files anywhere on the page.
 - **Storage checks before transfers** — uploads, joined-room downloads, pulls into a live room, share-sheet imports and Grab downloads check free space first and explain the shortfall ("only 1.2 GB free, this needs 3.4 GB") instead of starting and stalling when the disk fills. Files over the room's 2 GB limit are named up front. The host rejects oversized or over-capacity uploads before reading the body and closes the connection, flushes uploads to disk as they arrive so a full disk fails fast, and reports a full disk as such (HTTP 507) rather than as an access error.
@@ -101,7 +105,7 @@ or cloud upload.
 Current release version:
 
 ```text
-1.1.0+11
+1.1.1+12
 ```
 
 Android release versioning:
@@ -264,10 +268,11 @@ from secrets or repo variables of the same name when set.
 
 Release checklist:
 
-1. Bump `version:` in `pubspec.yaml` (e.g. `1.1.0+11`).
+1. Bump `version:` in `pubspec.yaml` (e.g. `1.1.1+12`).
 2. Run `python3 scripts/generate-desktop-assets.py` if brand images changed.
-3. Commit and push to `main`.
-4. Tag and push: `git tag -a v1.1.0 -m "Erebrus Drop 1.1.0" && git push origin v1.1.0`.
+3. Commit to `main`.
+4. Tag, then push the commit and tag together so CI builds the tagged commit once:
+   `git tag -a v1.1.1 -m "Erebrus Drop 1.1.1" && git push --atomic origin main v1.1.1`.
 5. Download artifacts from **GitHub → Releases** when the run finishes.
 
 See [docs/BUILD.md](docs/BUILD.md).
