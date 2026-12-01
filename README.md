@@ -49,7 +49,7 @@ or cloud upload.
 
 ## What's New in 1.1.1+12
 
-- **Smaller, obfuscated Android builds** — release builds now run R8 code and resource shrinking, which Google Play requires for its DEX obfuscation threshold. The release APK drops from 62.8 MB to 57.2 MB. Play Console receives the R8 mapping file inside the App Bundle, so crash reports stay readable.
+- **Smaller, obfuscated Android builds** — release builds now run R8 code and resource shrinking, which Google Play requires for its DEX obfuscation threshold. The release APK drops from 62.8 MB to 57.2 MB. Play Console receives the R8 mapping file inside the App Bundle, and the APKs published on GitHub now ship a `mapping.txt` beside them, so a stack trace from either is readable. Keep rules live in `android/app/proguard-rules.pro`: FFmpegKit ships none of its own and is resolved by name over JNI, so renaming it would break media work in release builds only.
 
 ### Previously in 1.1.0+11
 

@@ -192,6 +192,20 @@ jobs:
           cp build/app/outputs/flutter-apk/app-dappstore-release.apk "dist/erebrus-drop-dappstore-${TAG}.apk"
           cp build/app/outputs/bundle/playstoreRelease/app-playstore-release.aab "dist/erebrus-drop-playstore-${TAG}.aab"
 
+          # Release builds are obfuscated by R8, so a stack trace from a shipped
+          # APK is unreadable without the mapping. Play reads the copy embedded
+          # in the App Bundle; these are for the APKs published here. A missing
+          # mapping means R8 did not run — fail rather than ship a release
+          # nobody can debug.
+          for flavor in playstore dappstore; do
+            src="build/app/outputs/mapping/${flavor}Release/mapping.txt"
+            if [[ ! -f "${src}" ]]; then
+              echo "::error::${src} is missing — minification did not run for ${flavor}."
+              exit 1
+            fi
+            cp "${src}" "dist/erebrus-drop-${flavor}-${TAG}-mapping.txt"
+          done
+
           bt=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           apk_cert() {
             "${bt}/apksigner" verify --print-certs "$1" | awk '/certificate SHA-256 digest/ { print $NF; exit }'
