@@ -511,8 +511,13 @@ void main() {
     ownerClient.refresh = () async =>
         session('replacement', from: DateTime.now().toUtc());
     final owner = GatewaySessionBroker.owner(ownerClient);
+    // from: the real clock, for the same reason as the replacement above. The
+    // helper dates a session from the fake `instant` by default, so the refresh
+    // credential it builds expired 30 days after 2026-10-19 — and this is the
+    // one test whose repository reads the wall clock, so from 2026-11-18 it
+    // failed everywhere with "Sign in again to renew this session."
     await owner.install(
-      session('initial', access: Duration.zero),
+      session('initial', access: Duration.zero, from: DateTime.now().toUtc()),
       expectedGeneration: owner.beginLogin(),
       method: 'email',
     );

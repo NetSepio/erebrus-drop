@@ -117,10 +117,19 @@ android {
 
     buildTypes {
         release {
-            // Signing is assigned per flavor below. Flutter release builds do not
-            // enable code shrinking; keep resource shrinking off as well.
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // Signing is assigned per flavor below. R8 shrinks and obfuscates the
+            // DEX (Play flags apps with low obfuscation). The Flutter Gradle
+            // plugin adds its keep rules; plugins ship their own consumer rules.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            // Without proguardFiles nothing referenced proguard-rules.pro, so
+            // R8 ran on Flutter's rules alone. FFmpegKit ships none of its own
+            // and is resolved by name over JNI, which breaks in release builds
+            // only — see the file for what each rule is for.
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 
