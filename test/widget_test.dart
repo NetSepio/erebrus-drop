@@ -6,7 +6,7 @@ import 'package:erebrus_drop/features/onboarding/onboarding_screen.dart';
 import 'package:erebrus_drop/features/settings/about_screen.dart';
 import 'package:erebrus_drop/ui/theme/drop_theme.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 

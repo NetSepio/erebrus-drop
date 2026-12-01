@@ -4,7 +4,7 @@ import 'package:erebrus_drop/features/gateway/login_screen.dart';
 import 'package:erebrus_drop/features/wallet/solana_wallet_service.dart';
 import 'package:erebrus_drop/ui/theme/drop_theme.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

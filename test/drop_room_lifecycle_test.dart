@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:erebrus_drop/app.dart';
 import 'package:erebrus_drop/server/drop_server.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
