@@ -21,6 +21,7 @@ concurrency:
 # app, so they are configuration rather than credentials; signing secrets stay
 # scoped to the steps that use them.
 env:
+  FLUTTER_VERSION: "3.47.7"
   REOWN_PROJECT_ID: ${{ secrets.REOWN_PROJECT_ID || vars.REOWN_PROJECT_ID }}
   GATEWAY_URL: ${{ secrets.GATEWAY_URL || vars.GATEWAY_URL }}
   IPFS_GATEWAY_URL: ${{ secrets.IPFS_GATEWAY_URL || vars.IPFS_GATEWAY_URL }}
@@ -65,6 +66,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - run: flutter pub get
@@ -91,6 +93,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Check signing secrets
@@ -259,6 +262,7 @@ jobs:
         if: steps.gate.outputs.enabled == 'true'
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       # One interpreter for install and run: the runner's bare `pip` targets a
@@ -293,6 +297,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       # Plugin system libraries: libsecret (flutter_secure_storage),
@@ -333,6 +338,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - uses: actions/setup-python@v5
