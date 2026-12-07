@@ -120,11 +120,24 @@ uploads. The file object returned after commit does not echo
 does not define the field. D4 stays unimplemented until this app can send
 `hybrid_sealed` and show `SEALED_REQUIRED`.
 
+Public visibility has to stay plaintext. The gateway rejects `encrypted: true`
+on a public upload before the sealed-policy check, and this app always
+reserves `visibility: public` (`app.dart`). Sending
+`object_protection: hybrid_sealed` on that reserve does not commit a
+ciphertext object: a sealed upload has to be private, and the gateway record
+still carries the filename and size. Under `required` or
+`require_sealed_drop` there is no public-link upload.
+
 ## Risks found
 
-1. **Public objects are plaintext on IPFS.** A `public` gateway upload puts
-   the file's plaintext under a CID anyone can fetch. Sealing (D3) fixes
-   content, not names or sizes.
+1. **Public gateway uploads cannot be sealed.** This app always reserves
+   `visibility: public` (`app.dart`). The gateway stores that object's
+   plaintext under a CID anyone can fetch, and it rejects an encrypted public
+   upload. Sealing (D3) does not repair this path: a sealed object has to be
+   private, and the gateway record still shows the filename and size. Under
+   `required` or `require_sealed_drop` today's public reserve is
+   `SEALED_REQUIRED`, and a sealed public reserve fails earlier on the
+   plaintext rule. There is no public-link upload in that mode.
 2. **LAN rooms are plaintext**, password or not, and the server binds
    `0.0.0.0` (`drop_server.dart:801`).
 3. **Gateway upload memory.** `uploadFile` loads the file to hash it, so a
