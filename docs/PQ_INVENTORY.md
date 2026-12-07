@@ -20,7 +20,8 @@ the plan, and stops here as the plan asks.
   `GenerateIdentity`, `EncryptFile`, `DecryptFile` (streaming, cancellable;
   plaintext is staged in a private directory the caller passes, such as the
   app's support directory, and moved to the destination only after full
-  authentication; an empty directory is refused), `Fingerprint`,
+  authentication; an empty private-directory path is refused, and a directory
+  that exists and is empty is the normal staging directory), `Fingerprint`,
   `IsSealed`, and committed vectors from the upstream `age` CLI. Its streaming
   test (`TestLargeFileStreamsWithFlatMemory`, 128 MiB by default) fails if
   the heap grows by more than 16 MiB. A 32 MiB run on an M-series Mac: about
@@ -87,12 +88,17 @@ D2 says "extend the existing pairing exchange". There is none to extend.
   (`drop_gateway_client.dart:124-146`), then `reserveUpload`
   (`POST /api/v2/drop/uploads`) and `uploadContent`
   (`PUT …/content`, streamed).
+- WebDAV on the room server (`/dav`): `PUT`, `GET`, `MOVE`, and `PROPFIND`
+  (`drop_server.dart`, `_handleWebDav`). Auth is the room Basic check. `PUT`
+  streams through the same writer as other LAN uploads. There is no upload
+  resume or cancel token. `PROPFIND` exposes names and sizes to a WebDAV
+  client on the LAN. D3 has to cover this path too.
 
 ### 5. Where file names and sizes are visible
 
 | Path | Who sees name and size |
 |---|---|
-| LAN room | Anyone in the room (`GET /api/files`, password-gated when set), and anyone on the LAN path, because it is plaintext HTTP. The mDNS TXT record carries room and device names, not file names. |
+| LAN room | Anyone in the room (`GET /api/files`, password-gated when set), anyone on the LAN path, and a WebDAV client (`PROPFIND` on `/dav`), because it is plaintext HTTP. The mDNS TXT record carries room and device names, not file names. |
 | Gateway reservation | The gateway: `filename`, `content_type`, `size_bytes`, `sha256`, `visibility`, `scope`, `org_id`. |
 | Node storage | The node (Kubo) stores the bytes. A `public` object is fetchable by anyone who has its CID. |
 
@@ -101,8 +107,18 @@ D2 says "extend the existing pairing exchange". There is none to extend.
 `reserveUpload`, `uploadContent` and downloads send the gateway session bearer
 token (or an explicit `authorization` header) through `GatewayHttp`. The
 gateway reserves a slot on the chosen node and the PUT streams the bytes
-through it. There is no `object_protection` field yet; the gateway side of
-that is G5.
+through it. Gateway G4 already stores `object_protection` on
+`POST /api/v2/drop/uploads` and on the upload record. If the client omits it,
+the gateway derives `legacy_encrypted` or `plaintext` from `encrypted`, which
+never satisfies a sealed rule. Under `required` or `require_sealed_drop` the
+reserve is refused with `SEALED_REQUIRED` before the node is contacted, and
+the same check runs again before content is forwarded and again before
+commit. Drop's `reserveUpload` still sends `encrypted` and never
+`object_protection`, so a workspace that requires sealed Drop rejects current
+uploads. The file object returned after commit does not echo
+`object_protection` (the reservation view does). G5 counts those labels; it
+does not define the field. D4 stays unimplemented until this app can send
+`hybrid_sealed` and show `SEALED_REQUIRED`.
 
 ## Risks found
 
