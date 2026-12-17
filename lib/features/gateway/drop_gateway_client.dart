@@ -1,12 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:pointycastle/export.dart';
+import 'package:pointycastle/export.dart' hide Digest;
 
 import 'gateway_config.dart';
 import 'gateway_http.dart';
@@ -15,11 +16,17 @@ import 'gateway_session.dart';
 
 /// Client for the Erebrus gateway Drop endpoints.
 class DropGatewayClient {
-  DropGatewayClient({String? gatewayUrl, this.bearerToken, this.authorization})
-    : _base = GatewayHttp.normalizeBase(gatewayUrl ?? resolveGatewayUrl()),
-      _ipfsGatewayBase = GatewayHttp.normalizeBase(resolveIpfsGatewayUrl());
+  DropGatewayClient({
+    String? gatewayUrl,
+    this.bearerToken,
+    this.authorization,
+    Directory? stagingDirectory,
+  }) : _base = GatewayHttp.normalizeBase(gatewayUrl ?? resolveGatewayUrl()),
+       _ipfsGatewayBase = GatewayHttp.normalizeBase(resolveIpfsGatewayUrl()),
+       _stagingDirectoryOverride = stagingDirectory;
 
   final Uri _base;
+  final Directory? _stagingDirectoryOverride;
   Uri _ipfsGatewayBase;
   String? bearerToken;
   GatewaySessionAuthorization? authorization;
@@ -103,18 +110,23 @@ class DropGatewayClient {
     DropUploadReservation reservation,
     File file, {
     String? contentType,
+    void Function(int sent, int total)? onProgress,
+    GatewayTransferCancel? cancel,
   }) async {
     final uri = GatewayHttp.apiUri(
       _base,
       path: '/api/v2/drop/uploads/${reservation.uploadId}/content',
     );
+    final total = await file.length();
     final map = await GatewayHttp.putBytes(
       uri,
       () => file.openRead().cast<List<int>>(),
-      contentLength: await file.length(),
+      contentLength: total,
       contentType: contentType ?? 'application/octet-stream',
       bearerToken: bearerToken,
       authorization: authorization,
+      onProgress: onProgress == null ? null : (sent) => onProgress(sent, total),
+      cancel: cancel,
     );
     return DropGatewayFile.fromJson(map);
   }
@@ -129,21 +141,46 @@ class DropGatewayClient {
     String scope = 'public',
     String? orgId,
     String? contentType,
+    void Function(int sent, int total)? onProgress,
+    GatewayTransferCancel? cancel,
   }) async {
-    final bytes = await file.readAsBytes();
-    final digest = sha256.convert(bytes);
-    final sha = digest.toString();
+    final digest = await hashFile(file);
+    cancel?.throwIfCancelled();
     final reservation = await reserveUpload(
       nodeId: nodeId,
-      sizeBytes: bytes.length,
+      sizeBytes: digest.size,
       filename: filename,
       contentType: contentType ?? 'application/octet-stream',
       visibility: visibility,
       scope: scope,
       orgId: orgId,
-      sha256: sha,
+      sha256: digest.sha256,
     );
-    return uploadContent(reservation, file, contentType: contentType);
+    cancel?.throwIfCancelled();
+    return uploadContent(
+      reservation,
+      file,
+      contentType: contentType,
+      onProgress: onProgress,
+      cancel: cancel,
+    );
+  }
+
+  /// SHA-256 and size of [file], read in chunks on a background isolate so a
+  /// multi-gigabyte video neither fills memory nor freezes the UI.
+  static Future<({String sha256, int size})> hashFile(File file) {
+    final path = file.path;
+    return Isolate.run(() async {
+      final digest = _DigestSink();
+      final input = sha256.startChunkedConversion(digest);
+      var size = 0;
+      await for (final chunk in File(path).openRead()) {
+        input.add(chunk);
+        size += chunk.length;
+      }
+      input.close();
+      return (sha256: digest.value.toString(), size: size);
+    });
   }
 
   /// `GET /api/v2/drop/files` — caller's own Drop files.
@@ -180,15 +217,17 @@ class DropGatewayClient {
     return base64Encode(bytes).replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
   }
 
-  /// Downloads a gateway file to a temporary file.
+  /// Downloads a gateway file to a temporary file, which the caller must
+  /// delete once it has copied it.
   ///
   /// Tries several candidate URLs in order:
-  /// 1. Server-provided `download_url` / `gateway_url`.
-  /// 2. Public IPFS gateway at `GATEWAY_URL/ipfs/{cid}`.
-  /// 3. Authenticated private-file endpoints.
+  /// 1. The authenticated gateway endpoint for the workspace's own file.
+  /// 2. Server-provided `download_url` / `gateway_url`.
+  /// 3. The public IPFS gateway at `{IPFS_GATEWAY_URL}/ipfs/{cid}`, for public
+  ///    files only, so a private file's CID is never sent to a public gateway.
   ///
   /// If [encryptionKey] is provided and the file is encrypted, the bytes are
-  /// decrypted with AES-256-GCM before the file is returned.
+  /// decrypted with AES-256-GCM in chunks and the ciphertext is deleted.
   Future<File> downloadFile(
     DropGatewayFile file, {
     String? encryptionKey,
@@ -212,53 +251,62 @@ class DropGatewayClient {
       _safeName(file.filename),
     );
 
-    GatewayException? lastError;
-    for (var i = 0; i < candidates.length; i++) {
-      final url = candidates[i];
-      try {
-        await _downloadToTemp(
-          url,
-          tempFile,
-          needsAuth: _needsAuthForDownload(url),
-          onProgress: onProgress,
-        );
-        lastError = null;
-        break;
-      } on GatewayException catch (e) {
-        lastError = e;
-        if (e.statusCode == 401 ||
-            e.retryAt != null ||
-            e.errorCode == 'SESSION_CHANGED' ||
-            e.errorCode == 'SESSION_LOGIN_REQUIRED') {
-          rethrow;
+    var keepTemp = false;
+    try {
+      for (var i = 0; i < candidates.length; i++) {
+        final url = candidates[i];
+        try {
+          await _downloadToTemp(
+            url,
+            tempFile,
+            needsAuth: _needsAuthForDownload(url),
+            onProgress: onProgress,
+          );
+          break;
+        } on GatewayException catch (e) {
+          if (e.statusCode == 401 ||
+              e.retryAt != null ||
+              e.errorCode == 'SESSION_CHANGED' ||
+              e.errorCode == 'SESSION_LOGIN_REQUIRED') {
+            rethrow;
+          }
+          // Try the next candidate on HTTP errors (404, 403, etc.).
+          if (i == candidates.length - 1) rethrow;
+          continue;
         }
-        // Try the next candidate on HTTP errors (404, 403, etc.).
-        if (i == candidates.length - 1) rethrow;
-        continue;
       }
-    }
 
-    if (lastError != null) throw lastError;
-
-    if (file.encrypted && encryptionKey != null && encryptionKey.isNotEmpty) {
-      final encrypted = await tempFile.readAsBytes();
-      Uint8List decrypted;
-      try {
-        decrypted = _decryptAesGcm(
-          encrypted,
-          encryptionKey,
-          file.encryptionMetadata,
-          file.fileId,
-        );
-      } catch (e) {
-        throw GatewayException('Decryption failed: $e');
+      if (file.encrypted && encryptionKey != null && encryptionKey.isNotEmpty) {
+        final decryptedFile = File('${tempFile.path}.dec');
+        try {
+          await _decryptFileAesGcm(
+            tempFile,
+            decryptedFile,
+            encryptionKey,
+            file.encryptionMetadata,
+            file.fileId,
+          );
+        } catch (e) {
+          await _deleteQuietly(decryptedFile);
+          throw GatewayException('Decryption failed: $e');
+        }
+        return decryptedFile;
       }
-      final decryptedFile = File('${tempFile.path}.dec');
-      await decryptedFile.writeAsBytes(decrypted);
-      return decryptedFile;
-    }
 
-    return tempFile;
+      keepTemp = true;
+      return tempFile;
+    } finally {
+      // The ciphertext, and any partial download, never outlive this call.
+      if (!keepTemp) await _deleteQuietly(tempFile);
+    }
+  }
+
+  Future<void> _deleteQuietly(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (_) {
+      // The OS clears its temp folder eventually.
+    }
   }
 
   /// Builds the ordered list of URLs to try for a file download.
@@ -275,25 +323,21 @@ class DropGatewayClient {
       }
     }
 
-    addRaw(file.downloadUrl);
-    addRaw(file.gatewayUrl);
-    if (file.cid?.isNotEmpty == true) {
-      candidates.add(
-        GatewayHttp.apiUri(_ipfsGatewayBase, path: '/ipfs/${file.cid}'),
-      );
-    }
+    // The workspace's own files come through the gateway with the session
+    // first; the public IPFS gateway would learn the CID of every download.
     if (file.fileId.isNotEmpty) {
       candidates.add(
         GatewayHttp.apiUri(
           _base,
-          path: '/api/v2/drop/files/${file.fileId}/download',
+          path: '/api/v2/drop/files/${file.fileId}/content',
         ),
       );
+    }
+    addRaw(file.downloadUrl);
+    addRaw(file.gatewayUrl);
+    if (file.isPublic && file.cid?.isNotEmpty == true) {
       candidates.add(
-        GatewayHttp.apiUri(
-          _base,
-          path: '/api/v2/drop/uploads/${file.fileId}/download',
-        ),
+        GatewayHttp.apiUri(_ipfsGatewayBase, path: '/ipfs/${file.cid}'),
       );
     }
 
@@ -372,6 +416,8 @@ class DropGatewayClient {
   }
 
   Future<Directory> _downloadStagingDirectory() async {
+    final override = _stagingDirectoryOverride;
+    if (override != null) return override;
     final temp = await getTemporaryDirectory();
     return Directory(
       '${temp.path}${Platform.pathSeparator}erebrus_drop_downloads',
@@ -404,7 +450,8 @@ class DropGatewayClient {
     return safe.isEmpty ? 'download' : safe;
   }
 
-  /// Decrypts [encryptedBytes] using AES-256-GCM.
+  /// Decrypts [source] into [target] using AES-256-GCM, a chunk at a time
+  /// so the whole file is never held in memory.
   ///
   /// The [keyText] is treated as:
   ///   - a base64-encoded 32-byte key if it is 44 characters,
@@ -414,12 +461,16 @@ class DropGatewayClient {
   /// The 12-byte nonce is read from `metadata['iv']` or `metadata['nonce']`
   /// (base64). If absent, a deterministic nonce is derived from [fileId] so
   /// files encrypted without a stored nonce can still be decrypted.
-  Uint8List _decryptAesGcm(
-    Uint8List encryptedBytes,
+  ///
+  /// GCM releases plaintext before it checks the tag, so [target] is only
+  /// trustworthy once this returns; the caller deletes it on failure.
+  Future<void> _decryptFileAesGcm(
+    File source,
+    File target,
     String keyText,
     Map<String, dynamic>? metadata,
     String fileId,
-  ) {
+  ) async {
     final key = _deriveKey(keyText);
     var nonce = _decodeNonce(metadata);
     if (nonce == null || nonce.length != 12) {
@@ -427,23 +478,34 @@ class DropGatewayClient {
       nonce = Uint8List.fromList(hash.take(12).toList());
     }
 
-    // If the server returns the auth tag separately in metadata, append it.
-    final tagBase64 = (metadata?['tag'] ?? metadata?['auth_tag'])?.toString();
-    Uint8List cipherInput = encryptedBytes;
-    if (tagBase64 != null && tagBase64.isNotEmpty) {
-      final tag = base64Decode(tagBase64);
-      cipherInput = Uint8List(encryptedBytes.length + tag.length)
-        ..setAll(0, encryptedBytes)
-        ..setAll(encryptedBytes.length, tag);
-    }
-
     final cipher = GCMBlockCipher(
       AESEngine(),
     )..init(false, AEADParameters(KeyParameter(key), 128, nonce, Uint8List(0)));
+    final sink = target.openWrite();
     try {
-      return cipher.process(cipherInput);
+      void feed(List<int> chunk) {
+        final input = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
+        final out = Uint8List(input.length + 2 * cipher.blockSize);
+        final written = cipher.processBytes(input, 0, input.length, out, 0);
+        if (written > 0) sink.add(Uint8List.sublistView(out, 0, written));
+      }
+
+      await for (final chunk in source.openRead()) {
+        feed(chunk);
+      }
+      // If the server returns the auth tag separately in metadata, it
+      // follows the ciphertext.
+      final tagBase64 = (metadata?['tag'] ?? metadata?['auth_tag'])?.toString();
+      if (tagBase64 != null && tagBase64.isNotEmpty) {
+        feed(base64Decode(tagBase64));
+      }
+      final out = Uint8List(4 * cipher.blockSize);
+      final written = cipher.doFinal(out, 0);
+      if (written > 0) sink.add(Uint8List.sublistView(out, 0, written));
     } on ArgumentError catch (e) {
       throw StateError('Decryption failed: ${e.message}');
+    } finally {
+      await sink.close();
     }
   }
 
@@ -487,4 +549,16 @@ class DropGatewayClient {
     }
     return Uint8List.fromList(bytes);
   }
+}
+
+class _DigestSink implements Sink<Digest> {
+  Digest? _value;
+
+  Digest get value => _value!;
+
+  @override
+  void add(Digest data) => _value = data;
+
+  @override
+  void close() {}
 }

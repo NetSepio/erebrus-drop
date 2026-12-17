@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -82,7 +83,7 @@ class DesktopHostFolder {
     final entities = await folder.list(followLinks: false).toList();
     final items = <HostFolderItem>[];
     for (final entity in entities) {
-      final name = entity.uri.pathSegments.last;
+      final name = _entityName(entity);
       if (name.startsWith('.')) {
         continue;
       }
@@ -385,6 +386,10 @@ class DesktopHostFolder {
     }
   }
 
+  /// A directory's URI ends in `/`, so its last path segment is empty.
+  static String _entityName(FileSystemEntity entity) => entity.uri.pathSegments
+      .lastWhere((segment) => segment.isNotEmpty, orElse: () => '');
+
   static Future<HostFolderItem> _hostItemFromEntity({
     required Directory root,
     required FileSystemEntity entity,
@@ -392,7 +397,7 @@ class DesktopHostFolder {
     final stat = await entity.stat();
     if (stat.type == FileSystemEntityType.directory) {
       return HostFolderItem(
-        name: entity.uri.pathSegments.last,
+        name: _entityName(entity),
         path: _relativeHostPath(root: root, targetPath: entity.path),
         type: 'folder',
         sizeBytes: 0,
@@ -515,6 +520,10 @@ class DesktopHostFolder {
   }
 
   static Future<void> _openPath(String path) async {
+    if (defaultTargetPlatform == TargetPlatform.windows) {
+      await _openWithShell(path);
+      return;
+    }
     if (Platform.isMacOS) {
       final result = await Process.run('open', [path]);
       if (result.exitCode != 0) {
@@ -535,14 +544,20 @@ class DesktopHostFolder {
       }
       return;
     }
-    if (Platform.isWindows) {
-      final result = await Process.run('cmd', ['/c', 'start', '', path]);
-      if (result.exitCode != 0) {
-        throw _hostError(
-          'OPEN_FILE_UNAVAILABLE',
-          'No app can open this file type.',
-        );
-      }
+  }
+
+  /// Opens [path] with ShellExecuteW in the Windows runner, which takes the
+  /// path as a file name and never parses it. `cmd /c start` would run a
+  /// command hidden in a guest's file name such as `x&calc`, because Dart
+  /// quotes an argument only when it contains a space, tab or quote.
+  static Future<void> _openWithShell(String path) async {
+    try {
+      await _channel.invokeMethod<void>('openFile', {'path': path});
+    } on MissingPluginException {
+      throw _hostError(
+        'OPEN_FILE_UNAVAILABLE',
+        'No app can open this file type.',
+      );
     }
   }
 

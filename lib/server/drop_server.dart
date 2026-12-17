@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:mime/mime.dart';
 import 'package:path_provider/path_provider.dart';
@@ -14,7 +16,9 @@ import '../core/drop_models.dart';
 import '../core/host_folder_bridge.dart';
 import '../core/platform_network.dart';
 import '../core/storage_guard.dart';
+import '../core/transfer_guard.dart';
 import 'host_file_cache.dart';
+import 'zip_stream.dart';
 
 class DropServer {
   static final DropServer _instance = DropServer._internal();
@@ -28,6 +32,17 @@ class DropServer {
   static const Duration _folderUsageScanYield = Duration(milliseconds: 8);
   static const int _folderUsageScanBatchSize = 25;
   static const int _folderUsageScanMaxEntries = 20000;
+  static const int minPasswordLength = 8;
+  static const int _maxJsonBytes = 64 * 1024;
+  static const int _maxUploadCheckBytes = 1024 * 1024;
+  static const Duration _tokenLifetime = Duration(hours: 2);
+
+  /// A pull from a joined room fails when no bytes arrive for this long.
+  @visibleForTesting
+  static Duration pullIdleTimeout = const Duration(seconds: 30);
+
+  /// How long the other host may take to stage a file before sending it.
+  static const Duration _pullResponseTimeout = Duration(minutes: 10);
 
   HttpServer? _server;
   DropRoomSession? _session;
@@ -45,6 +60,13 @@ class DropServer {
   DateTime? _lastStorageSnapshotAt;
   Future<StorageSnapshot>? _storageSnapshotInFlight;
   final Map<String, DateTime> _tokens = <String, DateTime>{};
+  final _LoginThrottle _loginThrottle = _LoginThrottle();
+
+  /// WebDAV clients send Basic credentials on every request. A credential
+  /// that passed once is remembered (by its SHA-256) so the slow password
+  /// check runs once per client instead of once per request.
+  final Map<String, DateTime> _verifiedBasic = <String, DateTime>{};
+  final Map<String, Future<bool>> _basicChecks = <String, Future<bool>>{};
   _FolderUsageCache? _folderUsageCache;
   Future<void>? _folderUsageScanInFlight;
   bool _folderUsageRescanRequested = false;
@@ -53,6 +75,20 @@ class DropServer {
   DropRoomSession? get session => _session;
 
   bool get isRunning => _server != null;
+
+  /// Why [password] cannot protect a room, or null when it can. Every guess
+  /// costs a PBKDF2 run and failures back off, but a short password is still
+  /// guessable from anywhere on the network.
+  static String? passwordProblem(String password) {
+    final length = password.trim().length;
+    if (length == 0) {
+      return 'Enter a room password or turn off Require password.';
+    }
+    if (length < minPasswordLength) {
+      return 'Use a room password of at least $minPasswordLength characters.';
+    }
+    return null;
+  }
 
   /// Whether the running room has passed its burn-mode expiry. Backstop for the
   /// [_expiryTimer], which does not fire while the OS suspends the app; callers
@@ -76,9 +112,14 @@ class DropServer {
     Duration? expiry,
     RoomPermission permission = RoomPermission.fullAccess,
     String? hostFolderUri,
+    String? password,
   }) async {
     if (_server != null) {
       return _session!;
+    }
+    final problem = password == null ? null : passwordProblem(password);
+    if (problem != null) {
+      throw StateError(problem);
     }
     await rootDirectory.create(recursive: true);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -86,7 +127,9 @@ class DropServer {
     final createdAt = DateTime.now();
     final expiresAt = expiry == null ? null : createdAt.add(expiry);
     _dropDirectory = rootDirectory;
-    _passwordRecord = null;
+    _passwordRecord = password == null
+        ? null
+        : await _PasswordRecord.create(password);
     _session = DropRoomSession(
       id: _randomToken(16),
       name: 'Test Drop Room',
@@ -94,7 +137,7 @@ class DropServer {
       baseUrl: 'http://${server.address.address}:${server.port}',
       localIp: server.address.address,
       port: server.port,
-      authRequired: false,
+      authRequired: password != null,
       permission: permission,
       createdAt: createdAt,
       expiresAt: expiresAt,
@@ -117,6 +160,15 @@ class DropServer {
         'Select a Drop folder from phone storage before starting a room.',
       );
     }
+    final problem = config.authRequired
+        ? passwordProblem(config.password)
+        : null;
+    if (problem != null) {
+      throw StateError(problem);
+    }
+    final passwordRecord = config.authRequired
+        ? await _PasswordRecord.create(config.password)
+        : null;
 
     final tempDirectory = await getTemporaryDirectory();
     final roomDirectory = Directory('${tempDirectory.path}/ErebrusDropRuntime');
@@ -131,9 +183,7 @@ class DropServer {
         : createdAt.add(config.expiry!);
 
     _dropDirectory = null;
-    _passwordRecord = config.authRequired
-        ? _PasswordRecord.create(config.password)
-        : null;
+    _passwordRecord = passwordRecord;
     _session = DropRoomSession(
       id: _randomToken(16),
       name: config.name.trim().isEmpty
@@ -179,6 +229,9 @@ class DropServer {
     _expiryTimer?.cancel();
     _expiryTimer = null;
     _tokens.clear();
+    _loginThrottle.clear();
+    _verifiedBasic.clear();
+    _basicChecks.clear();
     final server = _server;
     _server = null;
     _session = null;
@@ -327,6 +380,7 @@ class DropServer {
     required DropFileItem item,
     String destinationPath = '/',
     void Function(int received, int total)? onProgress,
+    TransferCancel? cancel,
   }) async {
     if (item.type == 'folder') {
       throw const FileSystemException('Pull a file, not a folder.');
@@ -338,6 +392,12 @@ class DropServer {
     await transferDirectory.create(recursive: true);
     final temp = await _uniqueFile(transferDirectory, '.${item.name}.part');
     final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 8);
+    final watchdog = IdleWatchdog(
+      pullIdleTimeout,
+      () => client.close(force: true),
+    );
+    final stopListening = cancel?.onCancel(() => client.close(force: true));
     try {
       final request = await client.getUrl(
         Uri.parse('$sourceBaseUrl/api/files/${item.id}/download'),
@@ -348,6 +408,7 @@ class DropServer {
           'Bearer $sourceToken',
         );
       }
+      watchdog.kick(_pullResponseTimeout);
       final response = await request.close();
       if (response.statusCode >= 400) {
         final body = await utf8.decoder.bind(response).join();
@@ -358,89 +419,41 @@ class DropServer {
       final sink = temp.openWrite();
       var received = 0;
       try {
+        watchdog.kick();
         await for (final chunk in response) {
+          watchdog.kick();
           received += chunk.length;
           sink.add(chunk);
           onProgress?.call(received, response.contentLength);
         }
       } finally {
+        watchdog.stop();
         await sink.close();
       }
+      if (response.contentLength >= 0 && received != response.contentLength) {
+        throw const FileSystemException('The other Drop Room stopped sending.');
+      }
+      if (cancel?.isCancelled == true) throw const TransferCancelledException();
       await importLocalFile(
         file: temp,
         name: item.name,
         folderPath: destinationPath,
         mimeType: item.mimeType,
       );
+    } catch (error) {
+      if (cancel?.isCancelled == true) throw const TransferCancelledException();
+      if (watchdog.fired) {
+        throw const FileSystemException(
+          'The other Drop Room stopped responding. Check that it is still open on the same Wi-Fi.',
+        );
+      }
+      rethrow;
     } finally {
+      watchdog.stop();
+      stopListening?.call();
       client.close(force: true);
       if (await temp.exists()) {
         await temp.delete();
-      }
-    }
-  }
-
-  Future<void> pushFileToRoom({
-    required DropFileItem item,
-    required String targetBaseUrl,
-    required String targetToken,
-    String destinationPath = '/',
-    void Function(int sent, int total)? onProgress,
-  }) async {
-    if (item.type == 'folder') {
-      throw const FileSystemException('Push a file, not a folder.');
-    }
-    final session = _requireSession();
-    HostFolderCachedFile? cached;
-    File file;
-    String mimeType;
-    if (session.usesExternalHostFolder) {
-      cached = await _hostFolderBridge.copyFileToCache(
-        rootUri: session.hostFolderUri!,
-        path: item.path,
-      );
-      file = File(cached.path);
-      mimeType = cached.mimeType;
-    } else {
-      final entity = _entityFromId(item.id, enforceGuestScope: true);
-      if (entity is! File || !await entity.exists()) {
-        throw const FileSystemException('File was not found.');
-      }
-      file = entity;
-      mimeType = item.mimeType ?? _mimeType(item.name);
-    }
-
-    final client = HttpClient();
-    try {
-      final uri = Uri.parse(
-        '$targetBaseUrl/api/files/upload',
-      ).replace(queryParameters: {'path': destinationPath, 'name': item.name});
-      final request = await client.postUrl(uri);
-      request.headers
-        ..contentType = ContentType.parse(mimeType)
-        ..set(HttpHeaders.authorizationHeader, 'Bearer $targetToken');
-      final total = await file.length();
-      request.contentLength = total;
-      var sent = 0;
-      await for (final chunk in file.openRead()) {
-        sent += chunk.length;
-        request.add(chunk);
-        onProgress?.call(sent, total);
-      }
-      final response = await request.close();
-      if (response.statusCode >= 400) {
-        final body = await utf8.decoder.bind(response).join();
-        throw FileSystemException(body.isEmpty ? 'Could not push file.' : body);
-      }
-      await response.drain<void>();
-    } finally {
-      client.close(force: true);
-      final cachedPath = cached?.path;
-      if (cachedPath != null) {
-        final cachedFile = File(cachedPath);
-        if (await cachedFile.exists()) {
-          await cachedFile.delete();
-        }
       }
     }
   }
@@ -809,6 +822,9 @@ class DropServer {
   }
 
   Future<void> _serve(HttpServer server) async {
+    // Never let a browser guess a type: a guest's upload must not be read as
+    // HTML or script because of what its bytes look like.
+    server.defaultResponseHeaders.set('X-Content-Type-Options', 'nosniff');
     await for (final request in server) {
       unawaited(_handleRequest(request));
     }
@@ -855,9 +871,9 @@ class DropServer {
         final guestPath = _guestPathForRequest(roomPath);
         await _json(request, {
           'path': guestPath,
-          'items': (await listFiles(
-            guestPath,
-          )).map((item) => item.toJson()).toList(),
+          'items': _guestVisible(
+            await listFiles(guestPath),
+          ).map((item) => item.toJson()).toList(),
         });
         return;
       }
@@ -934,24 +950,6 @@ class DropServer {
         await _downloadBundle(request);
         return;
       }
-      if (path == '/api/server/pull' && request.method == 'POST') {
-        if (!_isAuthorized(request)) {
-          await _unauthorized(request);
-          return;
-        }
-        if (!await _permits(request, 'upload')) return;
-        await _serverPull(request);
-        return;
-      }
-      if (path == '/api/server/push' && request.method == 'POST') {
-        if (!_isAuthorized(request)) {
-          await _unauthorized(request);
-          return;
-        }
-        if (!await _permits(request, 'download')) return;
-        await _serverPush(request);
-        return;
-      }
       final segments = request.uri.pathSegments;
       if (segments.length == 4 &&
           segments[0] == 'api' &&
@@ -974,6 +972,13 @@ class DropServer {
             return;
           }
           if (!await _permits(request, 'streaming')) return;
+          if (!_isPlayableMedia(_mimeType(_decodeId(id)))) {
+            await _json(request, {
+              'error':
+                  'Only audio and video can be streamed. Download the file instead.',
+            }, statusCode: HttpStatus.forbidden);
+            return;
+          }
           await _downloadFile(request, id, asAttachment: false);
           return;
         }
@@ -1035,6 +1040,18 @@ class DropServer {
       await _respondSafely(request, {
         'error': 'This file is larger than the room upload limit.',
       }, statusCode: HttpStatus.requestEntityTooLarge);
+    } on _BodyTooLargeException {
+      try {
+        await _rejectUpload(
+          request,
+          'That request is too large.',
+          HttpStatus.requestEntityTooLarge,
+        );
+      } catch (_) {
+        await _respondSafely(request, {
+          'error': 'That request is too large.',
+        }, statusCode: HttpStatus.requestEntityTooLarge);
+      }
     } catch (error) {
       if (StorageGuard.isOutOfSpace(error)) {
         _invalidateStorageSnapshot();
@@ -1044,6 +1061,10 @@ class DropServer {
         }, statusCode: HttpStatus.insufficientStorage);
         return;
       }
+      // The details name host paths, so they stay in the host's log.
+      debugPrint(
+        'Drop Room ${request.method} ${request.uri.path} failed: $error',
+      );
       if (error is FileSystemException) {
         await _respondSafely(
           request,
@@ -1051,7 +1072,6 @@ class DropServer {
             'error': error.osError == null
                 ? error.message
                 : 'That file or folder could not be accessed.',
-            'detail': error.message,
           },
           statusCode: _isScopeViolation(error)
               ? HttpStatus.forbidden
@@ -1061,7 +1081,6 @@ class DropServer {
       }
       await _respondSafely(request, {
         'error': 'Something went wrong in this Drop Room.',
-        'detail': '$error',
       }, statusCode: HttpStatus.internalServerError);
     }
   }
@@ -1113,7 +1132,8 @@ class DropServer {
   }
 
   Future<void> _uploadCheck(HttpRequest request) async {
-    final body = await _readJson(request);
+    // A large batch lists every file name, so this body may be bigger.
+    final body = await _readJson(request, limit: _maxUploadCheckBytes);
     final files = (body['files'] as List? ?? const [])
         .whereType<Map>()
         .map(
@@ -1163,9 +1183,21 @@ class DropServer {
       await _json(request, _authJson(token));
       return;
     }
-    final body = await _readJson(request);
-    final password = body['password']?.toString() ?? '';
-    if (!passwordRecord.matches(password)) {
+    final address = _remoteAddress(request);
+    final wait = _loginThrottle.begin(address);
+    if (wait != null) {
+      await _tooManyAttempts(request, wait);
+      return;
+    }
+    var matched = false;
+    try {
+      final body = await _readJson(request);
+      final password = body['password']?.toString() ?? '';
+      matched = await passwordRecord.matches(password);
+    } finally {
+      _loginThrottle.finish(address, success: matched);
+    }
+    if (!matched) {
       await _json(request, {
         'error': 'Wrong password. Ask the host for the current room password.',
       }, statusCode: HttpStatus.unauthorized);
@@ -1173,6 +1205,19 @@ class DropServer {
     }
     final token = _issueToken();
     await _json(request, _authJson(token));
+  }
+
+  Future<void> _tooManyAttempts(HttpRequest request, Duration wait) {
+    final seconds = max(1, (wait.inMilliseconds / 1000).ceil());
+    request.response.headers.set(HttpHeaders.retryAfterHeader, '$seconds');
+    return _json(request, {
+      'error':
+          'Too many wrong passwords from this device. Try again in $seconds seconds.',
+    }, statusCode: HttpStatus.tooManyRequests);
+  }
+
+  String _remoteAddress(HttpRequest request) {
+    return request.connectionInfo?.remoteAddress.address ?? 'unknown';
   }
 
   Future<void> _uploadFile(HttpRequest request) async {
@@ -1331,42 +1376,65 @@ class DropServer {
     final bundleName = _sanitizeName(
       request.uri.queryParameters['name'] ?? 'erebrus-drop-bundle',
     );
-    final tempDirectory = await getTemporaryDirectory();
-    final bundleDirectory = Directory('${tempDirectory.path}/ErebrusDropZips');
-    await bundleDirectory.create(recursive: true);
-    final zipFile = await _uniqueFile(bundleDirectory, '$bundleName.zip');
-    final cachedFiles = <File>[];
-    try {
-      final entries = await _zipEntriesForIds(safeIds, cachedFiles);
-      if (entries.isEmpty) {
-        await _json(request, {
-          'error': 'Choose at least one file or folder to bundle.',
-        }, statusCode: HttpStatus.badRequest);
-        return;
-      }
-      await _writeZipFile(zipFile, entries);
-      await _downloadLocalFile(
-        request,
-        zipFile,
-        mimeType: 'application/zip',
-        fileName: zipFile.uri.pathSegments.last,
-        asAttachment: true,
+    // Only names and sizes are gathered here. Each file is read once, as the
+    // archive streams, so a bundle needs no temp copy of the folder or of the
+    // ZIP itself.
+    final entries = await _zipEntriesForIds(safeIds);
+    if (entries.isEmpty) {
+      await _json(request, {
+        'error': 'Choose at least one file or folder to bundle.',
+      }, statusCode: HttpStatus.badRequest);
+      return;
+    }
+    final response = request.response;
+    response.statusCode = HttpStatus.ok;
+    response.headers
+      ..contentType = ContentType('application', 'zip')
+      ..set(HttpHeaders.cacheControlHeader, 'no-store')
+      ..set('Content-Security-Policy', 'sandbox')
+      ..set(
+        HttpHeaders.contentDisposition,
+        'attachment; filename="${bundleName.replaceAll('"', '')}.zip"',
       );
-    } finally {
-      for (final file in cachedFiles) {
-        if (await file.exists()) {
-          await file.delete();
-        }
-      }
-      if (await zipFile.exists()) {
-        await zipFile.delete();
+    // The size is not known until the last file is read, so the body is
+    // chunked and cannot be resumed with a range request.
+    try {
+      await response.addStream(
+        zipStream(
+          Stream.fromIterable(entries),
+          zip64Threshold: zip64ThresholdForTesting,
+        ),
+      );
+      await response.close();
+    } catch (error) {
+      // Headers are already sent; cutting the connection is the only way to
+      // tell the client the archive is incomplete.
+      debugPrint('Drop Room bundle failed: $error');
+      try {
+        (await response.detachSocket(writeHeaders: false)).destroy();
+      } catch (_) {
+        // Already gone.
       }
     }
   }
 
+  /// Lowers the ZIP64 threshold so tests can check ZIP64 bundles without
+  /// writing 4 GiB.
+  @visibleForTesting
+  int zip64ThresholdForTesting = 0xffffffff;
+
   Future<void> _handleWebDav(HttpRequest request) async {
     try {
-      if (!_isWebDavAuthorized(request)) {
+      final auth = await _webDavAuthorization(request);
+      if (auth.retryAfter != null) {
+        request.response.headers.set(
+          HttpHeaders.retryAfterHeader,
+          '${max(1, (auth.retryAfter!.inMilliseconds / 1000).ceil())}',
+        );
+        await _webDavError(request, HttpStatus.tooManyRequests);
+        return;
+      }
+      if (!auth.allowed) {
         request.response.headers.set(
           HttpHeaders.wwwAuthenticateHeader,
           'Basic realm="Erebrus Drop"',
@@ -1451,7 +1519,7 @@ class DropServer {
     }
     final items = <DropFileItem>[item];
     if (item.type == 'folder' && depth != '0') {
-      items.addAll(await listFiles(path));
+      items.addAll(_guestVisible(await listFiles(path)));
     }
     final xml = StringBuffer()
       ..write('<?xml version="1.0" encoding="utf-8"?>')
@@ -1915,19 +1983,57 @@ class DropServer {
     return parts.isEmpty ? '/' : '/${parts.join('/')}';
   }
 
-  bool _isWebDavAuthorized(HttpRequest request) {
-    if (_isAuthorized(request)) return true;
+  Future<({bool allowed, Duration? retryAfter})> _webDavAuthorization(
+    HttpRequest request,
+  ) async {
+    const allowed = (allowed: true, retryAfter: null);
+    const denied = (allowed: false, retryAfter: null);
+    if (_isAuthorized(request)) return allowed;
     final passwordRecord = _passwordRecord;
     final header = request.headers.value(HttpHeaders.authorizationHeader);
-    if (passwordRecord == null) return true;
-    if (header == null || !header.startsWith('Basic ')) return false;
+    if (passwordRecord == null) return allowed;
+    if (header == null || !header.startsWith('Basic ')) return denied;
+    final key = sha256.convert(utf8.encode(header)).toString();
+    final verifiedUntil = _verifiedBasic[key];
+    if (verifiedUntil != null) {
+      if (DateTime.now().isBefore(verifiedUntil)) return allowed;
+      _verifiedBasic.remove(key);
+    }
+    // A client opening a folder sends several requests at once with the same
+    // credential; they share one check.
+    final pending = _basicChecks[key];
+    if (pending != null) {
+      return await pending ? allowed : denied;
+    }
+    final address = _remoteAddress(request);
+    final wait = _loginThrottle.begin(address);
+    if (wait != null) return (allowed: false, retryAfter: wait);
+    final check = _checkBasicPassword(passwordRecord, header);
+    _basicChecks[key] = check;
+    var matched = false;
+    try {
+      matched = await check;
+    } finally {
+      _basicChecks.remove(key);
+      _loginThrottle.finish(address, success: matched);
+    }
+    if (!matched) return denied;
+    if (_verifiedBasic.length >= 64) _verifiedBasic.clear();
+    _verifiedBasic[key] = DateTime.now().add(_tokenLifetime);
+    return allowed;
+  }
+
+  Future<bool> _checkBasicPassword(
+    _PasswordRecord passwordRecord,
+    String header,
+  ) async {
     try {
       final decoded = utf8.decode(base64.decode(header.substring(6).trim()));
       final separator = decoded.indexOf(':');
       final password = separator < 0
           ? decoded
           : decoded.substring(separator + 1);
-      return passwordRecord.matches(password);
+      return await passwordRecord.matches(password);
     } catch (_) {
       return false;
     }
@@ -1960,12 +2066,9 @@ class DropServer {
         .replaceAll("'", '&apos;');
   }
 
-  Future<List<_ZipEntry>> _zipEntriesForIds(
-    List<String> ids,
-    List<File> cachedFiles,
-  ) async {
+  Future<List<ZipStreamEntry>> _zipEntriesForIds(List<String> ids) async {
     final session = _requireSession();
-    final entries = <_ZipEntry>[];
+    final entries = <ZipStreamEntry>[];
     if (session.usesExternalHostFolder) {
       for (final id in ids) {
         final path = _decodeId(id);
@@ -1974,7 +2077,6 @@ class DropServer {
           path: path,
           zipPrefix: _zipRootName(path),
           entries: entries,
-          cachedFiles: cachedFiles,
         );
       }
       return entries;
@@ -1983,7 +2085,8 @@ class DropServer {
     for (final id in ids) {
       final entity = _entityFromId(id, enforceGuestScope: true);
       if (entity is File && await entity.exists()) {
-        entries.add(_ZipEntry(path: _entityName(entity), file: entity));
+        final size = (await entity.stat()).size;
+        entries.add(_localZipEntry(_entityName(entity), entity, size));
       } else if (entity is Directory && await entity.exists()) {
         await _collectLocalZipEntries(
           directory: entity,
@@ -1995,16 +2098,19 @@ class DropServer {
     return entries;
   }
 
+  ZipStreamEntry _localZipEntry(String path, File file, int size) =>
+      ZipStreamEntry(path: path, expectedSize: size, open: file.openRead);
+
   Future<void> _collectExternalZipEntries({
     required String path,
     required String zipPrefix,
-    required List<_ZipEntry> entries,
-    required List<File> cachedFiles,
+    required List<ZipStreamEntry> entries,
   }) async {
     final session = _requireSession();
+    final rootUri = session.hostFolderUri!;
     try {
       final children = await _hostFolderBridge.list(
-        rootUri: session.hostFolderUri!,
+        rootUri: rootUri,
         path: path,
       );
       for (final child in children) {
@@ -2014,33 +2120,72 @@ class DropServer {
             path: child.path,
             zipPrefix: childZipPath,
             entries: entries,
-            cachedFiles: cachedFiles,
           );
         } else {
-          final cached = await _hostFolderBridge.copyFileToCache(
-            rootUri: session.hostFolderUri!,
-            path: child.path,
+          entries.add(
+            ZipStreamEntry(
+              path: childZipPath,
+              expectedSize: child.sizeBytes,
+              open: () => _readHostFolderFile(rootUri, child.path),
+            ),
           );
-          final file = File(cached.path);
-          cachedFiles.add(file);
-          entries.add(_ZipEntry(path: childZipPath, file: file));
         }
       }
     } on PlatformException {
-      final cached = await _hostFolderBridge.copyFileToCache(
-        rootUri: session.hostFolderUri!,
+      entries.add(
+        ZipStreamEntry(
+          path: _zipRootName(path),
+          open: () => _readHostFolderFile(rootUri, path),
+        ),
+      );
+    }
+  }
+
+  /// Reads one file from the selected Drop folder for a bundle: in place
+  /// where the platform allows, otherwise through a cached copy that is
+  /// deleted as soon as the file has been streamed.
+  Stream<List<int>> _readHostFolderFile(String rootUri, String path) async* {
+    final local = await _hostFolderBridge.localFile(
+      rootUri: rootUri,
+      path: path,
+    );
+    if (local != null) {
+      yield* local.openRead();
+      return;
+    }
+    HostFileReader? reader;
+    try {
+      reader = await _hostFolderBridge.openFileReader(
+        rootUri: rootUri,
         path: path,
       );
-      final file = File(cached.path);
-      cachedFiles.add(file);
-      entries.add(_ZipEntry(path: _zipRootName(path), file: file));
+    } on PlatformException {
+      reader = null;
+    }
+    if (reader != null) {
+      try {
+        yield* reader.read(0, reader.size);
+      } finally {
+        await reader.close();
+      }
+      return;
+    }
+    final cached = await _hostFolderBridge.copyFileToCache(
+      rootUri: rootUri,
+      path: path,
+    );
+    final file = File(cached.path);
+    try {
+      yield* file.openRead();
+    } finally {
+      if (await file.exists()) await file.delete();
     }
   }
 
   Future<void> _collectLocalZipEntries({
     required Directory directory,
     required String zipPrefix,
-    required List<_ZipEntry> entries,
+    required List<ZipStreamEntry> entries,
   }) async {
     await for (final entity in directory.list(followLinks: false)) {
       final name = _entityName(entity);
@@ -2053,7 +2198,9 @@ class DropServer {
           entries: entries,
         );
       } else if (entity is File) {
-        entries.add(_ZipEntry(path: zipPath, file: entity));
+        entries.add(
+          _localZipEntry(zipPath, entity, (await entity.stat()).size),
+        );
       }
     }
   }
@@ -2063,67 +2210,6 @@ class DropServer {
       path,
     ).split('/').where((part) => part.isNotEmpty);
     return parts.isEmpty ? 'Drop Folder' : _sanitizeName(parts.last);
-  }
-
-  Future<void> _writeZipFile(File target, List<_ZipEntry> entries) async {
-    final writer = _ZipFileWriter(target);
-    await writer.open();
-    try {
-      for (final entry in entries) {
-        await writer.addFile(entry.path, entry.file);
-      }
-      await writer.close();
-    } catch (_) {
-      await writer.abort();
-      rethrow;
-    }
-  }
-
-  Future<void> _serverPull(HttpRequest request) async {
-    final body = await _readJson(request);
-    final sourceBaseUrl = body['sourceBaseUrl']?.toString() ?? '';
-    final sourceToken = body['sourceToken']?.toString() ?? '';
-    final itemJson = body['item'];
-    if (sourceBaseUrl.isEmpty || itemJson is! Map) {
-      await _json(request, {
-        'error': 'sourceBaseUrl and item are required.',
-      }, statusCode: HttpStatus.badRequest);
-      return;
-    }
-    final item = DropFileItem.fromJson(itemJson.cast<String, Object?>());
-    await pullFileFromRoom(
-      sourceBaseUrl: sourceBaseUrl,
-      sourceToken: sourceToken,
-      item: item,
-      destinationPath: body['destinationPath']?.toString() ?? '/',
-    );
-    await _json(request, {'ok': true}, statusCode: HttpStatus.created);
-  }
-
-  Future<void> _serverPush(HttpRequest request) async {
-    final body = await _readJson(request);
-    final targetBaseUrl = body['targetBaseUrl']?.toString() ?? '';
-    final targetToken = body['targetToken']?.toString() ?? '';
-    final itemId = body['itemId']?.toString() ?? '';
-    if (targetBaseUrl.isEmpty || itemId.isEmpty) {
-      await _json(request, {
-        'error': 'targetBaseUrl and itemId are required.',
-      }, statusCode: HttpStatus.badRequest);
-      return;
-    }
-    final entity = _entityFromId(itemId, enforceGuestScope: true);
-    if (entity is! File || !await entity.exists()) {
-      await _notFound(request);
-      return;
-    }
-    final item = await _itemFromEntity(entity);
-    await pushFileToRoom(
-      item: item,
-      targetBaseUrl: targetBaseUrl,
-      targetToken: targetToken,
-      destinationPath: body['destinationPath']?.toString() ?? '/',
-    );
-    await _json(request, {'ok': true}, statusCode: HttpStatus.created);
   }
 
   Future<void> _downloadLocalFile(
@@ -2224,8 +2310,13 @@ class DropServer {
     response.headers
       ..set(HttpHeaders.acceptRangesHeader, 'bytes')
       ..contentType = ContentType.parse(mimeType)
-      ..set(HttpHeaders.cacheControlHeader, 'no-store');
-    if (asAttachment) {
+      ..set(HttpHeaders.cacheControlHeader, 'no-store')
+      // A file opened in the browser runs in an opaque origin with scripts
+      // off, so it cannot read the room session or call the room API.
+      ..set('Content-Security-Policy', 'sandbox');
+    // Only audio and video play inline; HTML, SVG, PDF and everything else
+    // is handed to the browser as a download.
+    if (asAttachment || !_isPlayableMedia(mimeType)) {
       response.headers.set(
         HttpHeaders.contentDisposition,
         'attachment; filename="${fileName.replaceAll('"', '')}"',
@@ -2326,7 +2417,7 @@ class DropServer {
         'text': true,
         'webdav': true,
         'ocr': false,
-        'serverToServer': true,
+        'serverToServer': false,
       },
       'webdavUrl': '${session.baseUrl}/dav',
     };
@@ -2401,12 +2492,28 @@ class DropServer {
 
   String _issueToken() {
     final token = _randomToken(32);
-    _tokens[token] = DateTime.now().add(const Duration(hours: 2));
+    _tokens[token] = DateTime.now().add(_tokenLifetime);
     return token;
   }
 
-  Future<Map<String, Object?>> _readJson(HttpRequest request) async {
-    final body = await utf8.decoder.bind(request).join();
+  /// Reads a JSON object body of at most [limit] bytes. Login reads one
+  /// before any credential check, so the cap is what keeps a multi-gigabyte
+  /// POST from exhausting the host's memory.
+  Future<Map<String, Object?>> _readJson(
+    HttpRequest request, {
+    int limit = _maxJsonBytes,
+  }) async {
+    if (request.contentLength > limit) {
+      throw const _BodyTooLargeException();
+    }
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in request) {
+      if (bytes.length + chunk.length > limit) {
+        throw const _BodyTooLargeException();
+      }
+      bytes.add(chunk);
+    }
+    final body = utf8.decode(bytes.takeBytes());
     if (body.trim().isEmpty) {
       return <String, Object?>{};
     }
@@ -2719,6 +2826,22 @@ class DropServer {
     return entity.uri.pathSegments.where((segment) => segment.isNotEmpty).last;
   }
 
+  bool _isPlayableMedia(String mimeType) {
+    final type = mimeType.toLowerCase();
+    return type.startsWith('audio/') || type.startsWith('video/');
+  }
+
+  /// A "Media streaming only" room shows guests folders and the media they
+  /// can play, not the names of every other file in it.
+  List<DropFileItem> _guestVisible(List<DropFileItem> items) {
+    if (_requireSession().permission != RoomPermission.mediaStreamingOnly) {
+      return items;
+    }
+    return items
+        .where((item) => item.type == 'folder' || item.streamable)
+        .toList();
+  }
+
   String _mimeType(String path) {
     final extension = path.split('.').last.toLowerCase();
     switch (extension) {
@@ -2780,171 +2903,6 @@ class _UploadTooLargeException implements Exception {
   const _UploadTooLargeException();
 }
 
-class _ZipEntry {
-  const _ZipEntry({required this.path, required this.file});
-
-  final String path;
-  final File file;
-}
-
-class _ZipCentralRecord {
-  const _ZipCentralRecord({
-    required this.path,
-    required this.crc32,
-    required this.size,
-    required this.offset,
-  });
-
-  final String path;
-  final int crc32;
-  final int size;
-  final int offset;
-}
-
-class _ZipFileWriter {
-  _ZipFileWriter(this.file);
-
-  final File file;
-  final List<_ZipCentralRecord> _records = <_ZipCentralRecord>[];
-  RandomAccessFile? _raf;
-  int _offset = 0;
-  bool _closed = false;
-
-  Future<void> open() async {
-    _raf = await file.open(mode: FileMode.write);
-  }
-
-  Future<void> addFile(String path, File source) async {
-    final normalizedPath = path
-        .replaceAll('\\', '/')
-        .split('/')
-        .where((part) => part.trim().isNotEmpty)
-        .join('/');
-    if (normalizedPath.isEmpty) return;
-
-    final stat = await source.stat();
-    final size = stat.size;
-    if (size > 0xffffffff) {
-      throw const FileSystemException('ZIP64 bundles are not supported.');
-    }
-    final crc = await _ZipCrc32.file(source);
-    final nameBytes = utf8.encode(normalizedPath);
-    final localOffset = _offset;
-    await _write(_zipLocalHeader(nameBytes, crc, size));
-    await for (final chunk in source.openRead()) {
-      await _write(chunk);
-    }
-    _records.add(
-      _ZipCentralRecord(
-        path: normalizedPath,
-        crc32: crc,
-        size: size,
-        offset: localOffset,
-      ),
-    );
-  }
-
-  Future<void> close() async {
-    if (_closed) return;
-    final centralStart = _offset;
-    for (final record in _records) {
-      await _write(_zipCentralHeader(record));
-    }
-    final centralSize = _offset - centralStart;
-    await _write(_zipEndRecord(_records.length, centralSize, centralStart));
-    _closed = true;
-    await _raf?.close();
-  }
-
-  Future<void> abort() async {
-    if (_closed) return;
-    _closed = true;
-    await _raf?.close();
-  }
-
-  Future<void> _write(List<int> bytes) async {
-    await _raf!.writeFrom(bytes);
-    _offset += bytes.length;
-  }
-
-  Uint8List _zipLocalHeader(List<int> nameBytes, int crc, int size) {
-    final bytes = Uint8List(30 + nameBytes.length);
-    final data = ByteData.sublistView(bytes);
-    data.setUint32(0, 0x04034b50, Endian.little);
-    data.setUint16(4, 20, Endian.little);
-    data.setUint16(6, 0x0800, Endian.little);
-    data.setUint16(8, 0, Endian.little);
-    data.setUint16(10, 0, Endian.little);
-    data.setUint16(12, 0, Endian.little);
-    data.setUint32(14, crc, Endian.little);
-    data.setUint32(18, size, Endian.little);
-    data.setUint32(22, size, Endian.little);
-    data.setUint16(26, nameBytes.length, Endian.little);
-    data.setUint16(28, 0, Endian.little);
-    bytes.setRange(30, 30 + nameBytes.length, nameBytes);
-    return bytes;
-  }
-
-  Uint8List _zipCentralHeader(_ZipCentralRecord record) {
-    final nameBytes = utf8.encode(record.path);
-    final bytes = Uint8List(46 + nameBytes.length);
-    final data = ByteData.sublistView(bytes);
-    data.setUint32(0, 0x02014b50, Endian.little);
-    data.setUint16(4, 20, Endian.little);
-    data.setUint16(6, 20, Endian.little);
-    data.setUint16(8, 0x0800, Endian.little);
-    data.setUint16(10, 0, Endian.little);
-    data.setUint16(12, 0, Endian.little);
-    data.setUint16(14, 0, Endian.little);
-    data.setUint32(16, record.crc32, Endian.little);
-    data.setUint32(20, record.size, Endian.little);
-    data.setUint32(24, record.size, Endian.little);
-    data.setUint16(28, nameBytes.length, Endian.little);
-    data.setUint16(30, 0, Endian.little);
-    data.setUint16(32, 0, Endian.little);
-    data.setUint16(34, 0, Endian.little);
-    data.setUint16(36, 0, Endian.little);
-    data.setUint32(38, 0, Endian.little);
-    data.setUint32(42, record.offset, Endian.little);
-    bytes.setRange(46, 46 + nameBytes.length, nameBytes);
-    return bytes;
-  }
-
-  Uint8List _zipEndRecord(int count, int centralSize, int centralOffset) {
-    final bytes = Uint8List(22);
-    final data = ByteData.sublistView(bytes);
-    data.setUint32(0, 0x06054b50, Endian.little);
-    data.setUint16(4, 0, Endian.little);
-    data.setUint16(6, 0, Endian.little);
-    data.setUint16(8, count, Endian.little);
-    data.setUint16(10, count, Endian.little);
-    data.setUint32(12, centralSize, Endian.little);
-    data.setUint32(16, centralOffset, Endian.little);
-    data.setUint16(20, 0, Endian.little);
-    return bytes;
-  }
-}
-
-class _ZipCrc32 {
-  static final List<int> _table = List<int>.generate(256, (index) {
-    var value = index;
-    for (var bit = 0; bit < 8; bit++) {
-      value = (value & 1) == 1 ? 0xedb88320 ^ (value >> 1) : value >> 1;
-    }
-    return value;
-  });
-
-  static Future<int> file(File file) async {
-    var crc = 0xffffffff;
-    await for (final chunk in file.openRead()) {
-      for (final byte in chunk) {
-        crc = _table[(crc ^ byte) & 0xff] ^ (crc >> 8);
-      }
-    }
-    return (crc ^ 0xffffffff) & 0xffffffff;
-  }
-}
-
 class _FolderUsageCache {
   const _FolderUsageCache({
     required this.rootUri,
@@ -2995,7 +2953,7 @@ class _PasswordRecord {
     required this.iterations,
   });
 
-  factory _PasswordRecord.create(String password) {
+  static Future<_PasswordRecord> create(String password) async {
     final random = Random.secure();
     final salt = Uint8List.fromList(
       List<int>.generate(16, (_) => random.nextInt(256)),
@@ -3004,7 +2962,7 @@ class _PasswordRecord {
     return _PasswordRecord(
       salt: salt,
       iterations: iterations,
-      hash: _pbkdf2(password, salt, iterations),
+      hash: await _derive(password, salt, iterations),
     );
   }
 
@@ -3012,8 +2970,8 @@ class _PasswordRecord {
   final Uint8List hash;
   final int iterations;
 
-  bool matches(String password) {
-    final candidate = _pbkdf2(password, salt, iterations);
+  Future<bool> matches(String password) async {
+    final candidate = await _derive(password, salt, iterations);
     if (candidate.length != hash.length) {
       return false;
     }
@@ -3022,6 +2980,16 @@ class _PasswordRecord {
       diff |= hash[i] ^ candidate[i];
     }
     return diff == 0;
+  }
+
+  /// 120k PBKDF2 rounds take hundreds of milliseconds on a phone, so they run
+  /// off the UI isolate that also serves the room.
+  static Future<Uint8List> _derive(
+    String password,
+    Uint8List salt,
+    int iterations,
+  ) {
+    return Isolate.run(() => _pbkdf2(password, salt, iterations));
   }
 
   static Uint8List _pbkdf2(String password, Uint8List salt, int iterations) {
@@ -3040,4 +3008,103 @@ class _PasswordRecord {
     }
     return Uint8List.sublistView(result, 0, keyLength);
   }
+}
+
+class _BodyTooLargeException implements Exception {
+  const _BodyTooLargeException();
+}
+
+/// Per-address backoff for room password checks (login and WebDAV Basic).
+///
+/// The first [freeAttempts] wrong passwords cost nothing; each later one
+/// doubles the lockout, up to [maxLockout]. Checks still running count against
+/// the free attempts, so a burst of parallel guesses is cut off too.
+class _LoginThrottle {
+  static const int freeAttempts = 5;
+  static const Duration baseLockout = Duration(seconds: 2);
+  static const Duration maxLockout = Duration(minutes: 5);
+  static const Duration forgetAfter = Duration(minutes: 15);
+  static const int _maxTrackedAddresses = 1024;
+
+  final Map<String, _LoginAttempts> _byAddress = <String, _LoginAttempts>{};
+
+  /// Null when [address] may check a password now; otherwise how long to wait.
+  Duration? begin(String address) {
+    final now = DateTime.now();
+    final attempts = _byAddress[address];
+    if (attempts != null) {
+      final lockedUntil = attempts.lockedUntil;
+      if (lockedUntil != null && now.isBefore(lockedUntil)) {
+        return lockedUntil.difference(now);
+      }
+      // Past the free attempts only one check may run at a time.
+      if (attempts.inFlight > 0 &&
+          attempts.failures + attempts.inFlight >= freeAttempts) {
+        return const Duration(seconds: 1);
+      }
+    }
+    if (attempts == null && _byAddress.length >= _maxTrackedAddresses) {
+      _prune(now);
+    }
+    (_byAddress[address] ??= _LoginAttempts()).inFlight++;
+    return null;
+  }
+
+  void finish(String address, {required bool success}) {
+    final attempts = _byAddress[address];
+    if (attempts == null) return;
+    attempts.inFlight = max(0, attempts.inFlight - 1);
+    if (success) {
+      attempts
+        ..failures = 0
+        ..lockedUntil = null;
+    } else {
+      final now = DateTime.now();
+      attempts
+        ..failures += 1
+        ..lastFailureAt = now;
+      final over = attempts.failures - freeAttempts;
+      if (over >= 0) {
+        final seconds = min(
+          baseLockout.inSeconds * pow(2, min(over, 16)).toInt(),
+          maxLockout.inSeconds,
+        );
+        attempts.lockedUntil = now.add(Duration(seconds: seconds));
+      }
+    }
+    if (attempts.failures == 0 && attempts.inFlight == 0) {
+      _byAddress.remove(address);
+    }
+  }
+
+  void clear() => _byAddress.clear();
+
+  void _prune(DateTime now) {
+    _byAddress.removeWhere((_, attempts) {
+      if (attempts.inFlight > 0) return false;
+      final lockedUntil = attempts.lockedUntil;
+      if (lockedUntil != null && now.isBefore(lockedUntil)) return false;
+      final last = attempts.lastFailureAt;
+      return last == null || now.difference(last) > forgetAfter;
+    });
+    if (_byAddress.length >= _maxTrackedAddresses) {
+      // Still full of live lockouts: drop the oldest rather than grow.
+      final oldest = _byAddress.entries.toList()
+        ..sort(
+          (a, b) => (a.value.lastFailureAt ?? now).compareTo(
+            b.value.lastFailureAt ?? now,
+          ),
+        );
+      for (final entry in oldest.take(_byAddress.length ~/ 4)) {
+        _byAddress.remove(entry.key);
+      }
+    }
+  }
+}
+
+class _LoginAttempts {
+  int failures = 0;
+  int inFlight = 0;
+  DateTime? lockedUntil;
+  DateTime? lastFailureAt;
 }

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import 'gateway_config.dart';
 import 'gateway_session.dart';
 
@@ -9,6 +11,14 @@ import 'gateway_session.dart';
 abstract final class GatewayHttp {
   static const Duration _connectTimeout = Duration(seconds: 12);
   static const Duration _requestTimeout = Duration(seconds: 20);
+
+  /// An upload fails only when the connection takes no bytes for this long.
+  /// A limit on the whole body would fail any large file on a slow uplink.
+  @visibleForTesting
+  static Duration uploadStallTimeout = const Duration(seconds: 30);
+
+  /// How long the gateway may take to commit an upload after its last byte.
+  static const Duration _uploadResponseTimeout = Duration(minutes: 2);
 
   static HttpClient createClient() {
     final client = HttpClient();
@@ -190,10 +200,15 @@ abstract final class GatewayHttp {
     Stream<List<int>> Function()? bytes,
     int? contentLength,
     String? contentType,
+    void Function(int sent)? onProgress,
+    GatewayTransferCancel? cancel,
   }) async {
     checkRetryAfter(uri);
+    cancel?.throwIfCancelled();
     final client = createClient();
+    final stopListening = cancel?._listen(() => client.close(force: true));
     var transmissionStarted = false;
+    var stalled = false;
     try {
       final req = await client.openUrl(method, uri).timeout(_requestTimeout);
       // Credentials must not follow redirects to another origin.
@@ -211,10 +226,36 @@ abstract final class GatewayHttp {
         req.write(encodedBody);
       } else if (bytes != null) {
         transmissionStarted = true;
-        await req.addStream(bytes()).timeout(_requestTimeout);
+        Timer? watchdog;
+        void arm() {
+          watchdog?.cancel();
+          watchdog = Timer(uploadStallTimeout, () {
+            stalled = true;
+            client.close(force: true);
+          });
+        }
+
+        var sent = 0;
+        arm();
+        try {
+          // addStream pauses the file while the socket is full, so a chunk
+          // passing through here means the connection is still moving.
+          await req.addStream(
+            bytes().map((chunk) {
+              arm();
+              sent += chunk.length;
+              onProgress?.call(sent);
+              return chunk;
+            }),
+          );
+        } finally {
+          watchdog?.cancel();
+        }
       }
       transmissionStarted = true;
-      final res = await req.close().timeout(_requestTimeout);
+      final res = await req.close().timeout(
+        bytes != null ? _uploadResponseTimeout : _requestTimeout,
+      );
       final text = await utf8.decodeStream(res).timeout(_requestTimeout);
       if (res.statusCode < 200 || res.statusCode >= 300) {
         final failure = responseException(
@@ -227,22 +268,41 @@ abstract final class GatewayHttp {
       }
       if (text.isEmpty) return null;
       return jsonDecode(text);
-    } on SocketException {
-      throw GatewayException(
-        'Cannot reach Erebrus. Check your connection.',
-        outcomeUncertain: transmissionStarted,
-      );
-    } on TimeoutException {
-      throw GatewayException(
-        'Erebrus request timed out',
-        outcomeUncertain: transmissionStarted,
-      );
-    } on FormatException {
-      throw GatewayException(
-        'Invalid Erebrus response',
-        outcomeUncertain: true,
-      );
+    } on GatewayException {
+      rethrow;
+    } catch (error) {
+      if (cancel?.isCancelled == true) {
+        throw GatewayTransferCancel.exception(
+          outcomeUncertain: transmissionStarted,
+        );
+      }
+      if (stalled) {
+        throw GatewayException(
+          'The upload stalled. Check your connection and try again.',
+          outcomeUncertain: true,
+        );
+      }
+      if (error is SocketException || error is HttpException) {
+        throw GatewayException(
+          'Cannot reach Erebrus. Check your connection.',
+          outcomeUncertain: transmissionStarted,
+        );
+      }
+      if (error is TimeoutException) {
+        throw GatewayException(
+          'Erebrus request timed out',
+          outcomeUncertain: transmissionStarted,
+        );
+      }
+      if (error is FormatException) {
+        throw GatewayException(
+          'Invalid Erebrus response',
+          outcomeUncertain: true,
+        );
+      }
+      rethrow;
     } finally {
+      stopListening?.call();
       client.close(force: true);
     }
   }
@@ -314,6 +374,8 @@ abstract final class GatewayHttp {
     required String contentType,
     String? bearerToken,
     GatewaySessionAuthorization? authorization,
+    void Function(int sent)? onProgress,
+    GatewayTransferCancel? cancel,
   }) => protectedRequest(
     authorization: authorization,
     bearerToken: bearerToken,
@@ -325,12 +387,49 @@ abstract final class GatewayHttp {
         bytes: bytes,
         contentLength: contentLength,
         contentType: contentType,
+        onProgress: onProgress,
+        cancel: cancel,
       ),
     ),
   );
 
   static Map<String, dynamic> _map(dynamic decoded) =>
       decoded is Map ? Map<String, dynamic>.from(decoded) : const {};
+}
+
+/// Lets the user stop a long gateway transfer. Cancelling closes the
+/// connection, so the transfer fails at once with code [code].
+class GatewayTransferCancel {
+  static const String code = 'CANCELLED';
+
+  bool _cancelled = false;
+  final List<void Function()> _listeners = <void Function()>[];
+
+  bool get isCancelled => _cancelled;
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    for (final listener in List.of(_listeners)) {
+      listener();
+    }
+  }
+
+  void throwIfCancelled() {
+    if (_cancelled) throw exception();
+  }
+
+  static GatewayException exception({bool outcomeUncertain = false}) =>
+      GatewayException(
+        'Transfer cancelled',
+        errorCode: code,
+        outcomeUncertain: outcomeUncertain,
+      );
+
+  void Function() _listen(void Function() listener) {
+    _listeners.add(listener);
+    return () => _listeners.remove(listener);
+  }
 }
 
 class GatewayException implements Exception {

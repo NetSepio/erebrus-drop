@@ -1,10 +1,14 @@
+import 'dart:convert';
 import 'dart:math';
+
+import 'package:crypto/crypto.dart';
 
 import 'auth_config.dart';
 
 /// Parsed `erebrusdrop://auth` callback from the Erebrus webapp.
 class DesktopAuthCallback {
   const DesktopAuthCallback({
+    this.code = '',
     required this.token,
     required this.userId,
     required this.walletAddress,
@@ -12,26 +16,35 @@ class DesktopAuthCallback {
     required this.state,
   });
 
+  /// One-time sign-in code, exchanged with the PKCE verifier for a session.
+  final String code;
+
+  /// A bearer token, from pasted text only. Browser callbacks carry [code].
   final String token;
   final String userId;
   final String walletAddress;
   final String role;
   final String state;
 
-  /// Browser social/email sessions are valid without a linked wallet. The
-  /// gateway only supplies [walletAddress] for wallet-authenticated sessions.
-  bool get isValid => token.isNotEmpty && userId.isNotEmpty && state.isNotEmpty;
+  /// A browser callback is usable only with a code and the state it was
+  /// started with. Bearer tokens in the redirect are refused: any app that
+  /// registers `erebrusdrop://` could receive them, while a code is useless
+  /// without the verifier that never leaves this app.
+  bool get isValid => code.isNotEmpty && state.isNotEmpty;
 }
 
 /// Browser-based sign-in for desktop (and mobile fallback).
 ///
 /// Opens `{EREBRUS_WEB_ORIGIN}/auth` with a redirect back to
-/// [kErebrusAuthCallback]. The webapp completes wallet/social/email auth and
-/// redirects with a PASETO bearer token in the query string.
+/// [kErebrusAuthCallback], a `state` and a PKCE S256 `code_challenge`. The
+/// webapp completes wallet/social/email auth and redirects with a one-time
+/// `code`, which the app exchanges with its verifier at
+/// `POST /api/v2/auth/app-codes/exchange`.
 class DesktopWebAuth {
   DesktopWebAuth._();
 
   static String? _pendingState;
+  static String? _pendingVerifier;
 
   static String? get pendingState => _pendingState;
 
@@ -45,12 +58,16 @@ class DesktopWebAuth {
 
   static String buildLoginUrl() {
     final state = _newState();
+    final verifier = _newVerifier();
     _pendingState = state;
+    _pendingVerifier = verifier;
     return Uri.parse('$kErebrusWebOrigin$kErebrusDesktopAuthPath')
         .replace(
           queryParameters: {
             'redirect_uri': kErebrusAuthCallback,
             'state': state,
+            'code_challenge': codeChallenge(verifier),
+            'code_challenge_method': 'S256',
             'platform': isDesktopPlatform ? 'desktop' : 'mobile',
             'client_id': kErebrusBundleId,
           },
@@ -58,12 +75,36 @@ class DesktopWebAuth {
         .toString();
   }
 
-  /// Parses pasted text: full `erebrusdrop://auth?…` URL, query string, or raw PASETO.
+  /// PKCE S256: unpadded base64url of the SHA-256 of [verifier].
+  static String codeChallenge(String verifier) =>
+      _base64UrlNoPad(sha256.convert(ascii.encode(verifier)).bytes);
+
+  /// Checks [state] against the sign-in in progress and hands back its
+  /// verifier. The pending sign-in is cleared either way, so a code can be
+  /// redeemed at most once per browser round trip.
+  static String takeVerifier(String state) {
+    try {
+      validateState(state);
+      final verifier = _pendingVerifier;
+      if (verifier == null || verifier.isEmpty) {
+        throw const DesktopWebAuthException(
+          'Sign-in state mismatch — try again',
+        );
+      }
+      return verifier;
+    } finally {
+      clearPendingState();
+    }
+  }
+
+  /// Parses pasted text: full `erebrusdrop://auth?…` URL (with a code or a
+  /// token), query string, or raw PASETO.
   static DesktopAuthCallback? parseManualAuthInput(String input) {
     final trimmed = input.trim();
     if (trimmed.isEmpty) return null;
 
     if (trimmed.contains('://') ||
+        trimmed.contains('code=') ||
         trimmed.contains('token=') ||
         trimmed.contains('paseto=')) {
       var url = trimmed;
@@ -72,7 +113,7 @@ class DesktopWebAuth {
             '$kErebrusAuthCallback${trimmed.startsWith('?') ? trimmed : '?$trimmed'}';
       }
       final parsed = parseCallback(url);
-      if (parsed != null && parsed.token.isNotEmpty) return parsed;
+      if (parsed != null) return parsed;
     }
 
     if (trimmed.startsWith('v4.')) {
@@ -108,10 +149,12 @@ class DesktopWebAuth {
         '';
     final role = params['role'] ?? 'user';
     final state = params['state'] ?? '';
+    final code = params['code'] ?? '';
 
-    if (token.isEmpty) return null;
+    if (code.isEmpty && token.isEmpty) return null;
 
     return DesktopAuthCallback(
+      code: code,
       token: token,
       userId: userId,
       walletAddress: wallet,
@@ -120,7 +163,10 @@ class DesktopWebAuth {
     );
   }
 
-  static void clearPendingState() => _pendingState = null;
+  static void clearPendingState() {
+    _pendingState = null;
+    _pendingVerifier = null;
+  }
 
   static void validateState(String state) {
     final expected = _pendingState;
@@ -141,6 +187,15 @@ class DesktopWebAuth {
       (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0'),
     ).join();
   }
+
+  /// 32 random bytes as unpadded base64url: 43 characters, within RFC 7636.
+  static String _newVerifier() {
+    final r = Random.secure();
+    return _base64UrlNoPad(List<int>.generate(32, (_) => r.nextInt(256)));
+  }
+
+  static String _base64UrlNoPad(List<int> bytes) =>
+      base64Url.encode(bytes).replaceAll('=', '');
 }
 
 class DesktopWebAuthException implements Exception {

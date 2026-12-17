@@ -355,7 +355,8 @@ class DropAuthService {
     }
   }
 
-  /// Handles an `erebrusdrop://auth?token=...` callback from the browser.
+  /// Handles an `erebrusdrop://auth?code=...&state=...` callback from the
+  /// browser: checks the state and exchanges the code with the PKCE verifier.
   Future<void> handleWebAuthCallback(String url) async {
     if (!DesktopWebAuth.isAuthCallback(url)) return;
     if (_pendingWebGeneration != _sessions.generation) return;
@@ -366,19 +367,12 @@ class DropAuthService {
     try {
       final callback = DesktopWebAuth.parseCallback(url);
       if (callback == null || !callback.isValid) {
-        error.value = 'Sign-in callback was incomplete — try again';
+        error.value = callback != null && callback.token.isNotEmpty
+            ? 'This sign-in page is out of date. Paste the sign-in token instead, or try again later.'
+            : 'Sign-in callback was incomplete — try again';
         return;
       }
-      DesktopWebAuth.validateState(callback.state);
-      final session = DropAuthSession(
-        token: callback.token,
-        userId: callback.userId,
-        role: callback.role,
-        walletAddress: callback.walletAddress,
-      );
-      await _persistSession(session, generation: generation, method: 'web');
-      DesktopWebAuth.clearPendingState();
-      await _loadOrgs();
+      await _exchangeWebSignInCode(callback, generation);
     } on DesktopWebAuthException catch (e) {
       if (generation == _sessions.generation) error.value = e.message;
     } catch (e) {
@@ -387,6 +381,19 @@ class DropAuthService {
       _sessions.finishLogin(generation);
       if (generation == _sessions.generation) isAuthenticating.value = false;
     }
+  }
+
+  Future<void> _exchangeWebSignInCode(
+    DesktopAuthCallback callback,
+    int generation,
+  ) async {
+    final verifier = DesktopWebAuth.takeVerifier(callback.state);
+    final session = await _authClient.exchangeAppCode(
+      code: callback.code,
+      codeVerifier: verifier,
+    );
+    await _persistSession(session, generation: generation, method: 'web');
+    await _loadOrgs();
   }
 
   /// Allows pasting a PASETO or full callback URL.
@@ -407,6 +414,11 @@ class DropAuthService {
     error.value = null;
     try {
       final callback = DesktopWebAuth.parseManualAuthInput(input);
+      if (callback != null && callback.code.isNotEmpty) {
+        // A pasted callback URL from this app's own browser sign-in.
+        await _exchangeWebSignInCode(callback, generation);
+        return;
+      }
       if (callback == null || callback.token.isEmpty) {
         error.value =
             'Could not read a sign-in token — paste the PASETO or full callback URL';

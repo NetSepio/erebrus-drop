@@ -3,6 +3,7 @@
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 
@@ -17,6 +18,7 @@ namespace {
 constexpr char kChannelName[] = "com.erebrus.drop/network";
 constexpr char kPickFilesMethod[] = "pickFilesForUpload";
 constexpr char kSelectHostFolderMethod[] = "selectHostFolder";
+constexpr char kOpenFileMethod[] = "openFile";
 
 using FlutterMethodResult = flutter::MethodResult<flutter::EncodableValue>;
 
@@ -99,6 +101,67 @@ void FailWithHresult(FlutterMethodResult* result, const std::string& code,
                      const std::string& message, HRESULT hr) {
   result->Error(code, message,
                 flutter::EncodableValue(static_cast<int64_t>(hr)));
+}
+
+// Returns |utf8| as UTF-16, or an empty string when it is not valid UTF-8.
+std::wstring Utf16FromUtf8(const std::string& utf8) {
+  if (utf8.empty()) {
+    return std::wstring();
+  }
+  const int input_length = static_cast<int>(utf8.size());
+  const int target_length =
+      ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                            input_length, nullptr, 0);
+  if (target_length <= 0) {
+    return std::wstring();
+  }
+  std::wstring utf16(static_cast<size_t>(target_length), L'\0');
+  const int converted_length =
+      ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                            input_length, &utf16[0], target_length);
+  if (converted_length != target_length) {
+    return std::wstring();
+  }
+  return utf16;
+}
+
+// Opens a file with its default app. The path goes to ShellExecuteW as the
+// file to open, never through a command line, so characters such as & ^ % in
+// a guest's file name are just part of the name.
+void OpenFile(HWND owner_window, const flutter::EncodableValue* arguments,
+              FlutterMethodResult* result) {
+  const auto* map = arguments == nullptr
+                        ? nullptr
+                        : std::get_if<flutter::EncodableMap>(arguments);
+  const std::string* utf8_path = nullptr;
+  if (map != nullptr) {
+    const auto entry = map->find(flutter::EncodableValue("path"));
+    if (entry != map->end()) {
+      utf8_path = std::get_if<std::string>(&entry->second);
+    }
+  }
+  if (utf8_path == nullptr || utf8_path->empty() ||
+      utf8_path->find('\0') != std::string::npos) {
+    result->Error("OPEN_FILE_FAILED", "No file to open.");
+    return;
+  }
+  const std::wstring path = Utf16FromUtf8(*utf8_path);
+  if (path.empty()) {
+    result->Error("OPEN_FILE_FAILED", "The file name could not be read.");
+    return;
+  }
+
+  ScopedComInitializer com_initializer;
+  const HINSTANCE outcome = ::ShellExecuteW(owner_window, L"open", path.c_str(),
+                                            nullptr, nullptr, SW_SHOWNORMAL);
+  // Values above 32 mean success; anything else is an SE_ERR_* code.
+  const INT_PTR code = reinterpret_cast<INT_PTR>(outcome);
+  if (code <= 32) {
+    result->Error("OPEN_FILE_UNAVAILABLE", "No app can open this file type.",
+                  flutter::EncodableValue(static_cast<int64_t>(code)));
+    return;
+  }
+  result->Success();
 }
 
 void PickFilesForUpload(HWND owner_window, FlutterMethodResult* result) {
@@ -306,6 +369,10 @@ void RegisterErebrusDropChannel(flutter::FlutterEngine* engine,
         }
         if (call.method_name() == kSelectHostFolderMethod) {
           SelectHostFolder(owner, result.get());
+          return;
+        }
+        if (call.method_name() == kOpenFileMethod) {
+          OpenFile(owner, call.arguments(), result.get());
           return;
         }
         result->NotImplemented();

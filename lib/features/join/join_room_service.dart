@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/drop_models.dart';
 import '../../core/platform_downloads.dart';
+import '../../core/transfer_guard.dart';
 
 class JoinRoomException implements Exception {
   const JoinRoomException(this.message);
@@ -86,6 +88,19 @@ class JoinedDownloadResult {
 
 class JoinRoomService {
   static const Duration _connectionTimeout = Duration(seconds: 8);
+
+  /// A transfer fails when no bytes move for this long, for example when the
+  /// host phone sleeps or leaves the Wi-Fi mid-transfer.
+  @visibleForTesting
+  static Duration transferIdleTimeout = const Duration(seconds: 30);
+
+  /// How long the host may take to answer around a transfer: to save an
+  /// upload into its Drop folder, or to stage a file before sending it.
+  @visibleForTesting
+  static Duration transferResponseTimeout = const Duration(minutes: 10);
+
+  static const String _stalledMessage =
+      'The Drop Room stopped responding. Check that the host app is still open on the same Wi-Fi, then try again.';
 
   Future<JoinRoomPreview> preview(String rawUrl) async {
     final baseUrl = _normalizeBaseUrl(rawUrl);
@@ -193,6 +208,7 @@ class JoinRoomService {
     required File file,
     String? fileName,
     void Function(int sent, int total)? onProgress,
+    TransferCancel? cancel,
   }) async {
     final name = Uri.encodeQueryComponent(
       fileName ?? file.uri.pathSegments.last,
@@ -200,6 +216,11 @@ class JoinRoomService {
     final targetPath = Uri.encodeQueryComponent(path);
     final client = HttpClient();
     client.connectionTimeout = _connectionTimeout;
+    final watchdog = IdleWatchdog(
+      transferIdleTimeout,
+      () => client.close(force: true),
+    );
+    final stopListening = cancel?.onCancel(() => client.close(force: true));
     try {
       final request = await client.postUrl(
         Uri.parse('$baseUrl/api/files/upload?path=$targetPath&name=$name'),
@@ -210,24 +231,43 @@ class JoinRoomService {
       final total = await file.length();
       request.contentLength = total;
       var sent = 0;
-      await for (final chunk in file.openRead()) {
-        sent += chunk.length;
-        request.add(chunk);
-        onProgress?.call(sent, total);
-      }
+      watchdog.kick();
+      // addStream waits while the socket is full, so the file is read only
+      // as fast as the host takes it and a stall shows up as silence.
+      await request.addStream(
+        file.openRead().map((chunk) {
+          watchdog.kick();
+          sent += chunk.length;
+          onProgress?.call(sent, total);
+          return chunk;
+        }),
+      );
+      watchdog.kick(transferResponseTimeout);
       final response = await request.close();
       if (response.statusCode >= 400) {
         final body = await utf8.decoder.bind(response).join();
         throw JoinRoomException(_errorFromBody(body, 'Upload failed.'));
       }
       await response.drain<void>();
-    } on SocketException {
-      throw const JoinRoomException(
-        'The upload was interrupted. The host may be out of storage or offline.',
-      );
+    } catch (error) {
+      _throwIfStopped(cancel, watchdog);
+      if (error is SocketException || error is HttpException) {
+        throw const JoinRoomException(
+          'The upload was interrupted. The host may be out of storage or offline.',
+        );
+      }
+      rethrow;
     } finally {
+      watchdog.stop();
+      stopListening?.call();
       client.close(force: true);
     }
+  }
+
+  /// Rethrows a transfer failure as the cancel or stall that caused it.
+  void _throwIfStopped(TransferCancel? cancel, IdleWatchdog watchdog) {
+    if (cancel?.isCancelled == true) throw const TransferCancelledException();
+    if (watchdog.fired) throw const JoinRoomException(_stalledMessage);
   }
 
   /// Asks the host whether [files] fit before any bytes are sent. Returns a
@@ -265,17 +305,28 @@ class JoinRoomService {
     required String token,
     required DropFileItem item,
     void Function(int received, int total)? onProgress,
+    TransferCancel? cancel,
+    @visibleForTesting Directory? stagingDirectory,
+    @visibleForTesting
+    Future<JoinedDownloadResult> Function(File file)? saveDownload,
   }) async {
-    final directory = await _downloadStagingDirectory();
+    final directory = stagingDirectory ?? await _downloadStagingDirectory();
     await directory.create(recursive: true);
     final file = await _uniqueFile(directory, _safeName(item.name));
     final client = HttpClient();
     client.connectionTimeout = _connectionTimeout;
+    final watchdog = IdleWatchdog(
+      transferIdleTimeout,
+      () => client.close(force: true),
+    );
+    final stopListening = cancel?.onCancel(() => client.close(force: true));
     try {
       final request = await client.getUrl(
         Uri.parse('$baseUrl/api/files/${item.id}/download'),
       );
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      // The host may first copy a file out of its Drop folder.
+      watchdog.kick(transferResponseTimeout);
       final response = await request.close();
       if (response.statusCode >= 400) {
         final body = await utf8.decoder.bind(response).join();
@@ -285,21 +336,39 @@ class JoinRoomService {
       var received = 0;
       final total = response.contentLength;
       try {
+        watchdog.kick();
         await for (final chunk in response) {
+          watchdog.kick();
           received += chunk.length;
           sink.add(chunk);
           onProgress?.call(received, total);
         }
       } finally {
+        watchdog.stop();
         await sink.close();
       }
+      if (total >= 0 && received != total) {
+        throw const JoinRoomException(_stalledMessage);
+      }
+      if (cancel?.isCancelled == true) throw const TransferCancelledException();
+      if (saveDownload != null) return await saveDownload(file);
       final saved = await PlatformDownloads.saveFileToDownloads(
         source: file,
         name: item.name,
         mimeType: item.mimeType,
       );
       return JoinedDownloadResult(name: saved.name, location: saved.location);
+    } catch (error) {
+      _throwIfStopped(cancel, watchdog);
+      if (error is SocketException || error is HttpException) {
+        throw const JoinRoomException(
+          'The download was interrupted. Check that the host app is still open on the same Wi-Fi.',
+        );
+      }
+      rethrow;
     } finally {
+      watchdog.stop();
+      stopListening?.call();
       client.close(force: true);
       await _deleteIfPresent(file);
     }
