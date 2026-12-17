@@ -1,6 +1,6 @@
 # Erebrus Drop
 
-Current version: `1.1.1+12`
+Current version: `1.1.2+13`
 
 Erebrus Drop is a local-first file and text sharing app for nearby devices. A
 phone can create a temporary Drop Room on the current Wi-Fi network or hotspot,
@@ -20,9 +20,10 @@ or cloud upload.
 - Connect WebDAV clients to a live Drop Room through the `/dav` endpoint.
 - Scan Drop Room QR codes with native Android and iOS camera scanners.
 - Pull files from a joined room directly into a live hosted room.
-- Use optional room passwords and scoped folder access.
+- Use optional room passwords (at least 8 characters) and scoped folder access.
 - Save received files to the platform-appropriate user-visible location.
-- Transfer directly on your local network, or explicitly use Erebrus nodes for global reach.
+- Transfer directly on your local network, or explicitly use Erebrus nodes for global reach
+  (node uploads are public and not encrypted; the app asks first).
 - Grab videos, audio and photos from public links (YouTube, X, TikTok, Reddit, Bluesky, Vimeo,
   SoundCloud, direct/HLS links) entirely on-device, finished with a bundled FFmpeg.
 
@@ -47,7 +48,18 @@ or cloud upload.
   `REDDIT_CLIENT_ID` to use Reddit's official app-only OAuth instead.
 - `integration_test/media_grab_test.dart` exercises the full pipeline on a device (network).
 
-## What's New in 1.1.1+12
+## What's New in 1.1.2+13
+
+- **Rooms hold up on shared Wi-Fi** — a guest can no longer make the host fetch other addresses on its network: the unused `/api/server/pull` and `/push` routes are gone. The host caps request sizes, checks room passwords off the UI thread, and slows down repeated wrong passwords from the same device, so nobody on the network can freeze it without the password. Room passwords now need at least 8 characters, and error replies no longer include the host's file paths.
+- **Media-only rooms share only media** — "Media streaming only" rooms list and stream audio and video (MP4, MOV, M4V, WebM, MKV, MP3, M4A, WAV, FLAC, Ogg and Opus) and nothing else. In every room, other files download as attachments instead of opening in the browser, so an uploaded HTML or SVG file can't run script inside the room page. AAC and 3GP files aren't playable in media-only rooms yet.
+- **Opening a guest's file on Windows is safe** — Open in the Library no longer passes the file name through the command shell, where a crafted name could run a command.
+- **Erebrus node uploads and downloads** — uploads stream from disk with a stall timeout instead of a fixed 20-second limit, so large files on slow connections finish, with progress and Cancel. Node uploads are public and not encrypted, so the app now says so and asks before each one. Workspace files download through your signed-in session first, after a free-space check, and the temporary encrypted and decrypted copies are deleted afterwards. Switching workspace resets the target node and discards lists still loading for the previous workspace.
+- **Joined-room transfers can't hang** — transfers can be cancelled, and stop with a clear message when the host stops responding instead of blocking every later transfer. Leaving a room ends its transfers.
+- **ZIP downloads stream** — folder and multi-file downloads are zipped on the fly instead of copied to temporary storage first, and archives over 4 GB use ZIP64.
+- **Desktop sign-in uses a one-time code (PKCE)** — browser sign-in now returns a short-lived code that only this app can exchange for a session, and a callback carrying a raw token is refused. **Paste token from clipboard** stays visible as the fallback when the browser doesn't return to the app.
+- **Builds** — third-party GitHub Actions that handle signing secrets are pinned by commit.
+
+### Previously in 1.1.1+12
 
 - **Smaller, obfuscated Android builds** — release builds now run R8 code and resource shrinking, which Google Play requires for its DEX obfuscation threshold. The release APK drops from 62.8 MB to 57.2 MB. Play Console receives the R8 mapping file inside the App Bundle, and the APKs published on GitHub now ship a `mapping.txt` beside them, so a stack trace from either is readable. Keep rules live in `android/app/proguard-rules.pro`: FFmpegKit ships none of its own and is resolved by name over JNI, so renaming it would break media work in release builds only.
 
@@ -105,7 +117,7 @@ or cloud upload.
 Current release version:
 
 ```text
-1.1.1+12
+1.1.2+13
 ```
 
 Android release versioning:
@@ -268,11 +280,11 @@ from secrets or repo variables of the same name when set.
 
 Release checklist:
 
-1. Bump `version:` in `pubspec.yaml` (e.g. `1.1.1+12`).
+1. Bump `version:` in `pubspec.yaml` (e.g. `1.1.2+13`).
 2. Run `python3 scripts/generate-desktop-assets.py` if brand images changed.
 3. Commit to `main`.
 4. Tag, then push the commit and tag together so CI builds the tagged commit once:
-   `git tag -a v1.1.1 -m "Erebrus Drop 1.1.1" && git push --atomic origin main v1.1.1`.
+   `git tag -a v1.1.2 -m "Erebrus Drop 1.1.2" && git push --atomic origin main v1.1.2`.
 5. Download artifacts from **GitHub → Releases** when the run finishes.
 
 See [docs/BUILD.md](docs/BUILD.md).

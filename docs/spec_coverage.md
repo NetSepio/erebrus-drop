@@ -1,6 +1,6 @@
 # Erebrus Drop Spec Coverage
 
-Current app version: `1.1.1+12`
+Current app version: `1.1.2+13`
 
 ## Implemented in this repo
 
