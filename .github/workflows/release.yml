@@ -287,7 +287,11 @@ jobs:
 
   build-linux:
     needs: [prepare, verify]
-    runs-on: ubuntu-latest
+    # Pinned: the Linux bundle needs the glibc of the Ubuntu it is built on,
+    # so a newer runner image would quietly drop users on older distros. The
+    # newer image's libayatana-appindicator also deprecates app_indicator_new,
+    # which failed tray_manager's -Werror build in the first v1.1.2 run.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
