@@ -93,7 +93,7 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  testWidgets('shows token recovery only while waiting for browser return', (
+  testWidgets('keeps token recovery available after a legacy browser callback', (
     tester,
   ) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
@@ -111,6 +111,11 @@ void main() {
 
     expect(find.text('Paste sign-in token'), findsNothing);
     expect(find.text('Browser didn’t return?'), findsOneWidget);
+    expect(find.text('Paste token from clipboard'), findsOneWidget);
+    auth.awaitingWebCallback.value = false;
+    auth.error.value = 'Paste the sign-in token instead';
+    await tester.pumpAndSettle();
+    expect(find.text('Browser didn’t return?'), findsNothing);
     expect(find.text('Paste token from clipboard'), findsOneWidget);
     debugDefaultTargetPlatformOverride = null;
   });

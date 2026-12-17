@@ -46,6 +46,16 @@
 //            "PICK_FOLDER_UNAVAILABLE" is reserved: Dart synthesizes it when
 //            no native handler is registered at all.
 //
+//   method:  "openFile"
+//   args:    {"path": String}  // absolute path of an existing file
+//   returns: null once the shell has handed the file to its default app.
+//            The path is passed to ShellExecuteW as the file to open, never
+//            through cmd.exe, so a guest's file name cannot inject a command.
+//   errors:  FlutterError with code "OPEN_FILE_FAILED" for a missing or
+//            unreadable path, or "OPEN_FILE_UNAVAILABLE" when ShellExecuteW
+//            fails (no associated app, access denied); details carry its
+//            SE_ERR_* code.
+//
 // Any other method on this channel is answered with notImplemented, matching
 // the behaviour before this handler existed. In particular
 // restoreHostFolderAccess and releaseHostFolderAccess are macOS-only, and

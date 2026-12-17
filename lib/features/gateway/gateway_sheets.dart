@@ -35,6 +35,42 @@ Future<bool> confirmGatewaySignOut(BuildContext context) async {
       false;
 }
 
+/// Gateway uploads are pinned to IPFS unencrypted, so anyone holding the CID
+/// can fetch them, whichever node they go to. Until uploads are encrypted the
+/// user confirms that before any bytes leave the device.
+Future<bool> confirmPublicGatewayUpload(
+  BuildContext context, {
+  required List<String> fileNames,
+  required String nodeName,
+}) async {
+  final subject = fileNames.length == 1
+      ? fileNames.single
+      : '${fileNames.length} files';
+  return await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Upload publicly?'),
+          content: Text(
+            '$subject will be pinned to $nodeName as a public file. '
+            'Anyone with its link or IPFS CID can download it, even from a '
+            'private node. Gateway uploads are not encrypted yet.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.of(context).pop(true),
+              icon: const Icon(Icons.public_rounded),
+              label: const Text('Upload publicly'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+}
+
 Future<GatewayOrgSheetResult> showGatewayOrgSheet({
   required BuildContext context,
   required DropAuthService authService,

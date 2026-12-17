@@ -16,12 +16,14 @@ import 'core/host_folder_bridge.dart';
 import 'core/platform_capabilities.dart';
 import 'core/platform_network.dart';
 import 'core/storage_guard.dart';
+import 'core/transfer_guard.dart';
 import 'core/user_error.dart';
 import 'features/gateway/drop_auth_service.dart';
 import 'features/gateway/gateway_config.dart';
 import 'features/gateway/gateway_http.dart';
 import 'features/gateway/gateway_models.dart';
 import 'features/gateway/gateway_sheets.dart';
+import 'features/gateway/gateway_workspace_loads.dart';
 import 'features/gateway/login_screen.dart';
 import 'features/host/host_folder_service.dart';
 import 'features/host/room_runtime_service.dart';
@@ -145,9 +147,12 @@ class _DropHomeScreenState extends State<DropHomeScreen>
   List<DropGatewayFile> _gatewayFiles = const [];
   bool _gatewayNodesLoading = false;
   bool _gatewayFilesLoading = false;
+  final GatewayWorkspaceLoads _gatewayLoads = GatewayWorkspaceLoads();
   String? _gatewayError;
   DropNode? _selectedSendNode;
   bool _gatewayUploading = false;
+  double? _gatewayUploadProgress;
+  GatewayTransferCancel? _gatewayUploadCancel;
   String? _gatewayUploadedCid;
   String _ipfsGatewayUrl = resolveIpfsGatewayUrl();
   int _libraryScopeIndex = 0; // 0 Local, 1 Global
@@ -214,6 +219,11 @@ class _DropHomeScreenState extends State<DropHomeScreen>
   String? _joinActivity;
   String? _nearbyDiscoveryMessage;
   TransferProgress? _joinTransfer;
+  TransferCancel? _joinTransferCancel;
+
+  /// Bumped whenever the joined room is left or replaced, so requests still
+  /// running for the old room cannot write into the new one's state.
+  int _joinGeneration = 0;
   String? _libraryError;
   List<DropFileItem> _files = <DropFileItem>[];
   Timer? _refreshTimer;
@@ -327,18 +337,31 @@ class _DropHomeScreenState extends State<DropHomeScreen>
 
   void _onSelectedOrgChanged() {
     if (!_dropAuthService.isSignedIn || !mounted) return;
+    _resetGatewayWorkspace();
     unawaited(_refreshGatewayNodes());
     unawaited(_refreshGatewayFiles());
+  }
+
+  /// Forgets everything loaded for the previous workspace or account. Its
+  /// target node may be private to it, and a fetch still running for it must
+  /// not fill the new workspace's lists.
+  void _resetGatewayWorkspace() {
+    _gatewayLoads.switchWorkspace();
+    setState(() {
+      _gatewayNodes = const [];
+      _gatewayFiles = const [];
+      _selectedSendNode = null;
+      _selectedGlobalFile = null;
+      _gatewayUploadedCid = null;
+      _gatewayNodesLoading = false;
+      _gatewayFilesLoading = false;
+    });
   }
 
   void _onGatewayAuthChanged() {
     if (!mounted) return;
     if (!_dropAuthService.isSignedIn) {
-      setState(() {
-        _gatewayNodes = const [];
-        _gatewayFiles = const [];
-        _selectedSendNode = null;
-      });
+      _resetGatewayWorkspace();
       if (_dropAuthService.error.value ==
           'Your session expired. Please sign in again.') {
         _snack('Your session expired. Please sign in again.');
@@ -350,11 +373,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
 
   void _onGatewayLoginCompleted() {
     if (!mounted) return;
-    setState(() {
-      _gatewayNodes = const [];
-      _gatewayFiles = const [];
-      _selectedSendNode = null;
-    });
+    _resetGatewayWorkspace();
   }
 
   Future<void> _revalidateGatewaySession() async {
@@ -364,7 +383,9 @@ class _DropHomeScreenState extends State<DropHomeScreen>
   }
 
   Future<void> _refreshGatewayNodes() async {
-    if (!_dropAuthService.isSignedIn || _gatewayNodesLoading) return;
+    if (!_dropAuthService.isSignedIn) return;
+    final ticket = _gatewayLoads.begin(GatewayLoad.nodes);
+    if (ticket == null) return;
     if (mounted) setState(() => _gatewayNodesLoading = true);
     _gatewayError = null;
     try {
@@ -384,7 +405,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         if (seen.contains(n.nodeId)) return false;
         return seen.add(n.nodeId);
       }).toList();
-      if (mounted) {
+      if (mounted && _gatewayLoads.isCurrent(ticket)) {
         setState(() {
           _gatewayNodes = nodes;
           if (_selectedSendNode == null && nodes.isNotEmpty) {
@@ -397,9 +418,17 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         });
       }
     } catch (e) {
-      if (mounted) setState(() => _gatewayError = e.toString());
+      if (mounted && _gatewayLoads.isCurrent(ticket)) {
+        setState(() => _gatewayError = e.toString());
+      }
     } finally {
-      if (mounted) setState(() => _gatewayNodesLoading = false);
+      _gatewayLoads.end(GatewayLoad.nodes, ticket);
+      if (mounted) {
+        setState(
+          () =>
+              _gatewayNodesLoading = _gatewayLoads.isLoading(GatewayLoad.nodes),
+        );
+      }
     }
   }
 
@@ -421,7 +450,9 @@ class _DropHomeScreenState extends State<DropHomeScreen>
   }
 
   Future<void> _refreshGatewayFiles() async {
-    if (!_dropAuthService.isSignedIn || _gatewayFilesLoading) return;
+    if (!_dropAuthService.isSignedIn) return;
+    final ticket = _gatewayLoads.begin(GatewayLoad.files);
+    if (ticket == null) return;
     if (mounted) setState(() => _gatewayFilesLoading = true);
     try {
       final myFiles = await _dropAuthService.gatewayClient.fetchMyFiles();
@@ -435,11 +466,21 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         return seen.add(f.id);
       }).toList();
       files.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      if (mounted) setState(() => _gatewayFiles = files);
+      if (mounted && _gatewayLoads.isCurrent(ticket)) {
+        setState(() => _gatewayFiles = files);
+      }
     } catch (e) {
-      if (mounted) setState(() => _gatewayError = e.toString());
+      if (mounted && _gatewayLoads.isCurrent(ticket)) {
+        setState(() => _gatewayError = e.toString());
+      }
     } finally {
-      if (mounted) setState(() => _gatewayFilesLoading = false);
+      _gatewayLoads.end(GatewayLoad.files, ticket);
+      if (mounted) {
+        setState(
+          () =>
+              _gatewayFilesLoading = _gatewayLoads.isLoading(GatewayLoad.files),
+        );
+      }
     }
   }
 
@@ -1843,6 +1884,49 @@ class _DropHomeScreenState extends State<DropHomeScreen>
               ? () => unawaited(_uploadToGatewayNode())
               : null,
         ),
+        if (_gatewayUploading) ...[
+          const SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              value: _gatewayUploadProgress,
+              minHeight: 6,
+            ),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _gatewayUploadProgress == null
+                      ? 'Preparing upload…'
+                      : '${(_gatewayUploadProgress! * 100).round()}% uploaded',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              TextButton(
+                onPressed: () => _gatewayUploadCancel?.cancel(),
+                child: const Text('Cancel upload'),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 8),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Icon(Icons.public_rounded, size: 16, color: DropTheme.muted),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                'Uploads are public and not encrypted. Anyone with the IPFS '
+                'CID can download them, even from a private node.',
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: DropTheme.muted),
+              ),
+            ),
+          ],
+        ),
       ],
     );
     return LayoutBuilder(
@@ -1868,7 +1952,22 @@ class _DropHomeScreenState extends State<DropHomeScreen>
   Future<void> _uploadToGatewayNode() async {
     final picked = await _nativeFilePickerService.pickFileForUpload();
     if (picked == null || picked.path.isEmpty) return;
-    await _uploadFileToGatewayNode(File(picked.path), picked.name);
+    try {
+      if (!await _confirmPublicGatewayUpload([picked.name])) return;
+      await _uploadFileToGatewayNode(File(picked.path), picked.name);
+    } finally {
+      await _nativeFilePickerService.discard([picked]);
+    }
+  }
+
+  Future<bool> _confirmPublicGatewayUpload(List<String> names) async {
+    final node = _selectedSendNode;
+    if (node == null || !mounted) return false;
+    return confirmPublicGatewayUpload(
+      context,
+      fileNames: names,
+      nodeName: node.name,
+    );
   }
 
   Future<void> _uploadDroppedFilesToGateway(List<String> paths) async {
@@ -1880,28 +1979,43 @@ class _DropHomeScreenState extends State<DropHomeScreen>
       _snack('Select an Erebrus node first');
       return;
     }
+    final files = <(File, String)>[];
     for (final path in paths) {
       final file = File(path);
       if (!await file.exists()) continue;
       final name = file.uri.pathSegments.isEmpty
           ? 'dropped-file'
           : file.uri.pathSegments.last;
-      await _uploadFileToGatewayNode(file, name);
+      files.add((file, name));
+    }
+    if (files.isEmpty) return;
+    if (!await _confirmPublicGatewayUpload([for (final f in files) f.$2])) {
+      return;
+    }
+    for (final (file, name) in files) {
+      if (!await _uploadFileToGatewayNode(file, name)) break;
     }
   }
 
-  Future<void> _uploadFileToGatewayNode(File file, String filename) async {
+  /// Uploads one file; false when the user cancelled, so a batch stops.
+  Future<bool> _uploadFileToGatewayNode(File file, String filename) async {
     final node = _selectedSendNode;
     final org = _dropAuthService.selectedOrg.value;
-    if (node == null) return;
-    if (!mounted) return;
+    if (node == null) return false;
+    if (!mounted) return false;
+    final cancel = GatewayTransferCancel();
     setState(() {
       _gatewayUploading = true;
       _gatewayUploadedCid = null;
+      _gatewayUploadProgress = null;
+      _gatewayUploadCancel = cancel;
     });
+    var lastUpdate = DateTime.fromMillisecondsSinceEpoch(0);
     try {
       final isOrgNode = org != null && node.orgId == org.id;
       final orgId = isOrgNode ? org.id : null;
+      // Gateway uploads cannot be encrypted yet, and the gateway requires
+      // encryption for private files, so every upload is public (D5).
       final uploaded = await _dropAuthService.gatewayClient.uploadFile(
         nodeId: node.nodeId,
         file: file,
@@ -1909,16 +2023,42 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         visibility: 'public',
         scope: isOrgNode ? 'private' : 'public',
         orgId: orgId,
+        cancel: cancel,
+        onProgress: (sent, total) {
+          if (!mounted || total <= 0) return;
+          final now = DateTime.now();
+          if (now.difference(lastUpdate).inMilliseconds < 250 &&
+              sent != total) {
+            return;
+          }
+          lastUpdate = now;
+          setState(() => _gatewayUploadProgress = sent / total);
+        },
       );
-      if (!mounted) return;
+      if (!mounted) return true;
       setState(() => _gatewayUploadedCid = uploaded.cid);
       _snack('$filename pinned to ${node.name}');
       unawaited(_refreshGatewayFiles());
+      return true;
     } catch (e) {
-      if (!mounted) return;
-      _snack('Upload failed: ${userErrorText(e)}');
+      final cancelled =
+          e is GatewayException && e.errorCode == GatewayTransferCancel.code;
+      if (mounted) {
+        _snack(
+          cancelled
+              ? 'Upload of $filename cancelled'
+              : 'Upload failed: ${userErrorText(e)}',
+        );
+      }
+      return !cancelled;
     } finally {
-      if (mounted) setState(() => _gatewayUploading = false);
+      if (mounted) {
+        setState(() {
+          _gatewayUploading = false;
+          _gatewayUploadProgress = null;
+          _gatewayUploadCancel = null;
+        });
+      }
     }
   }
 
@@ -1936,10 +2076,26 @@ class _DropHomeScreenState extends State<DropHomeScreen>
       encryptionKey = await _promptEncryptionKey(file.filename);
       if (encryptionKey == null || encryptionKey.isEmpty) return;
     }
+    // The download is staged in the cache, decrypted beside it when needed,
+    // then copied into the Drop folder.
+    final stats = await PlatformNetwork.getStorageStats();
+    final shortfall = StorageGuard.shortfallMessage(
+      requiredBytes: StorageGuard.requiredBytes([
+        file.sizeBytes,
+        if (file.encrypted) file.sizeBytes,
+      ]),
+      availableBytes: stats['availableBytes'],
+      device: 'This device',
+    );
+    if (shortfall != null) {
+      if (mounted) _snack(shortfall);
+      return;
+    }
     if (!mounted) return;
     _snack('Downloading ${file.filename}…');
+    File? temp;
     try {
-      final temp = await _dropAuthService.gatewayClient.downloadFile(
+      temp = await _dropAuthService.gatewayClient.downloadFile(
         file,
         encryptionKey: encryptionKey,
       );
@@ -1964,6 +2120,17 @@ class _DropHomeScreenState extends State<DropHomeScreen>
     } catch (e) {
       if (!mounted) return;
       _snack('Download failed: ${userErrorText(e)}');
+    } finally {
+      // The staged copy may be decrypted plaintext; it never stays in the
+      // cache once it is in the Drop folder, or once saving failed.
+      final staged = temp;
+      if (staged != null) {
+        try {
+          if (await staged.exists()) await staged.delete();
+        } catch (_) {
+          // The OS clears its temp folder eventually.
+        }
+      }
     }
   }
 
@@ -3344,6 +3511,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
   }
 
   Future<void> _openJoinRoomDetail(JoinRoomPreview preview) async {
+    if (_joinPreview?.baseUrl != preview.baseUrl) _abandonJoinedRoomWork();
     _setJoinState(() {
       if (_joinPreview?.baseUrl != preview.baseUrl) {
         _joinSession = null;
@@ -3446,8 +3614,20 @@ class _DropHomeScreenState extends State<DropHomeScreen>
     );
   }
 
+  /// Cancels the joined room's transfer and makes every request still
+  /// running for it stale.
+  void _abandonJoinedRoomWork() {
+    _joinGeneration++;
+    _joinTransferCancel?.cancel();
+    _joinTransferCancel = null;
+  }
+
+  bool _isJoinedRoomCurrent(int generation) =>
+      mounted && generation == _joinGeneration;
+
   void _disconnectJoinedRoom(JoinRoomPreview preview) {
     if (_joinPreview?.baseUrl != preview.baseUrl) return;
+    _abandonJoinedRoomWork();
     _setJoinState(() {
       _joinPreview = null;
       _joinSession = null;
@@ -3545,6 +3725,14 @@ class _DropHomeScreenState extends State<DropHomeScreen>
             const SizedBox(height: 4),
             Text(transfer.detail, style: Theme.of(context).textTheme.bodySmall),
           ],
+          if (!transfer.completed && _joinTransferCancel != null)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () => _joinTransferCancel?.cancel(),
+                child: const Text('Cancel'),
+              ),
+            ),
         ],
       ),
     );
@@ -3652,8 +3840,9 @@ class _DropHomeScreenState extends State<DropHomeScreen>
             return ValueListenableBuilder<int>(
               valueListenable: _networkUiVersion,
               builder: (context, _, _) {
-                final passwordRequiredButEmpty =
-                    _usePassword && _password.text.trim().isEmpty;
+                final passwordProblem = _usePassword
+                    ? DropServer.passwordProblem(_password.text)
+                    : null;
                 return Padding(
                   padding: EdgeInsets.fromLTRB(
                     16,
@@ -3775,7 +3964,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
                           busy: _starting,
                           onPressed:
                               _starting ||
-                                  passwordRequiredButEmpty ||
+                                  passwordProblem != null ||
                                   !_networkStatus.isReady
                               ? null
                               : () async {
@@ -3784,10 +3973,10 @@ class _DropHomeScreenState extends State<DropHomeScreen>
                                   if (mounted && started) navigator.pop();
                                 },
                         ),
-                        if (passwordRequiredButEmpty) ...[
+                        if (passwordProblem != null) ...[
                           const SizedBox(height: 8),
                           Text(
-                            'Enter a password or turn off Require password.',
+                            passwordProblem,
                             style: Theme.of(context).textTheme.bodySmall,
                           ),
                         ] else if (!_networkStatus.isReady) ...[
@@ -3811,8 +4000,11 @@ class _DropHomeScreenState extends State<DropHomeScreen>
 
   Future<bool> _startRoom() async {
     final password = _password.text.trim();
-    if (_usePassword && password.isEmpty) {
-      _snack('Enter a room password or turn off Require password.');
+    final passwordProblem = _usePassword
+        ? DropServer.passwordProblem(password)
+        : null;
+    if (passwordProblem != null) {
+      _snack(passwordProblem);
       return false;
     }
     setState(() => _starting = true);
@@ -4411,6 +4603,13 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         return 'video/x-m4v';
       case 'webm':
         return 'video/webm';
+      case 'flac':
+        return 'audio/flac';
+      case 'opus':
+      case 'ogg':
+        return 'audio/ogg';
+      case 'mkv':
+        return 'video/x-matroska';
       case 'mp3':
         return 'audio/mpeg';
       case 'm4a':
@@ -4429,6 +4628,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
     try {
       final preview = await _joinRoomService.preview(_joinUrl.text);
       if (!mounted) return;
+      _abandonJoinedRoomWork();
       _setJoinState(() {
         _joinPreview = preview;
         _joinSession = null;
@@ -4479,6 +4679,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
       context,
     ).push<String>(MaterialPageRoute(builder: (_) => const QrScanScreen()));
     if (scannedUrl == null || scannedUrl.trim().isEmpty) return;
+    _abandonJoinedRoomWork();
     _setJoinState(() {
       _tab = 1;
       _joinUrl.text = scannedUrl;
@@ -4494,6 +4695,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
     final preview = _joinPreview;
     final joinSession = _joinSession;
     if (preview == null || joinSession == null) return;
+    final room = _joinGeneration;
     _setJoinState(() => _joinActivity = 'Loading remote files...');
     try {
       final items = await _joinRoomService.listFiles(
@@ -4501,13 +4703,13 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         token: joinSession.token,
         path: _joinPath,
       );
-      if (!mounted) return;
+      if (!_isJoinedRoomCurrent(room)) return;
       _setJoinState(() {
         _joinItems = items;
         _joinActivity = null;
       });
     } catch (error) {
-      if (mounted) {
+      if (_isJoinedRoomCurrent(room)) {
         _setJoinState(
           () => _joinActivity = 'Could not load files: ${userErrorText(error)}',
         );
@@ -4579,7 +4781,9 @@ class _DropHomeScreenState extends State<DropHomeScreen>
       _snack(shortfall);
       return;
     }
-    if (!mounted) return;
+    if (!mounted || _joinTransferBusy()) return;
+    final room = _joinGeneration;
+    final cancel = _joinTransferCancel = TransferCancel();
     _setJoinState(
       () => _joinTransfer = TransferProgress(
         direction: TransferDirection.download,
@@ -4597,8 +4801,9 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         baseUrl: preview.baseUrl,
         token: joinSession.token,
         item: item,
+        cancel: cancel,
         onProgress: (received, total) {
-          if (!mounted) return;
+          if (!_isJoinedRoomCurrent(room)) return;
           final now = DateTime.now();
           if (now.difference(lastUpdate).inMilliseconds < 250 &&
               received != total) {
@@ -4619,7 +4824,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
           );
         },
       );
-      if (!mounted) return;
+      if (!_isJoinedRoomCurrent(room)) return;
       _setJoinState(() {
         _joinTransfer = TransferProgress.complete(
           direction: TransferDirection.download,
@@ -4631,10 +4836,16 @@ class _DropHomeScreenState extends State<DropHomeScreen>
       });
       _snack('Saved to ${saved.location}');
     } catch (error) {
-      if (mounted) {
+      if (_isJoinedRoomCurrent(room)) {
         _setJoinState(() => _joinTransfer = null);
-        _snack('Could not download file: ${userErrorText(error)}');
+        _snack(
+          error is TransferCancelledException
+              ? 'Download cancelled'
+              : 'Could not download file: ${userErrorText(error)}',
+        );
       }
+    } finally {
+      if (identical(_joinTransferCancel, cancel)) _joinTransferCancel = null;
     }
   }
 
@@ -4654,7 +4865,9 @@ class _DropHomeScreenState extends State<DropHomeScreen>
       _snack(shortfall.replaceFirst('The host device', 'This device'));
       return;
     }
-    if (!mounted) return;
+    if (!mounted || _joinTransferBusy()) return;
+    final room = _joinGeneration;
+    final cancel = _joinTransferCancel = TransferCancel();
     _setJoinState(
       () => _joinTransfer = TransferProgress(
         direction: TransferDirection.download,
@@ -4673,8 +4886,9 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         sourceToken: joinSession.token,
         item: item,
         destinationPath: _defaultUploadPath,
+        cancel: cancel,
         onProgress: (received, total) {
-          if (!mounted) return;
+          if (!_isJoinedRoomCurrent(room)) return;
           final now = DateTime.now();
           if (now.difference(lastUpdate).inMilliseconds < 250 &&
               received != total) {
@@ -4695,21 +4909,29 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         },
       );
       if (!mounted) return;
-      _setJoinState(() {
-        _joinTransfer = TransferProgress.complete(
-          direction: TransferDirection.download,
-          title: 'Pulled ${item.name}',
-          detail: 'Saved to your Drop Room',
-          totalBytes: item.sizeBytes,
-        );
-      });
+      if (_isJoinedRoomCurrent(room)) {
+        _setJoinState(() {
+          _joinTransfer = TransferProgress.complete(
+            direction: TransferDirection.download,
+            title: 'Pulled ${item.name}',
+            detail: 'Saved to your Drop Room',
+            totalBytes: item.sizeBytes,
+          );
+        });
+      }
       await _refreshRoomData();
       _snack('Pulled ${item.name} into your room');
     } catch (error) {
-      if (mounted) {
+      if (_isJoinedRoomCurrent(room)) {
         _setJoinState(() => _joinTransfer = null);
-        _snack('Could not pull file: ${userErrorText(error)}');
+        _snack(
+          error is TransferCancelledException
+              ? 'Pull cancelled'
+              : 'Could not pull file: ${userErrorText(error)}',
+        );
       }
+    } finally {
+      if (identical(_joinTransferCancel, cancel)) _joinTransferCancel = null;
     }
   }
 
@@ -4741,7 +4963,12 @@ class _DropHomeScreenState extends State<DropHomeScreen>
       _snack(shortfall);
       return;
     }
-    if (!mounted) return;
+    if (!mounted || _joinTransferBusy()) {
+      await _nativeFilePickerService.discard(pickedFiles);
+      return;
+    }
+    final room = _joinGeneration;
+    final cancel = _joinTransferCancel = TransferCancel();
     _setJoinState(
       () => _joinTransfer = TransferProgress(
         direction: TransferDirection.upload,
@@ -4765,8 +4992,9 @@ class _DropHomeScreenState extends State<DropHomeScreen>
           path: _joinPath,
           file: File(picked.path),
           fileName: fileName,
+          cancel: cancel,
           onProgress: (sent, total) {
-            if (!mounted) return;
+            if (!_isJoinedRoomCurrent(room)) return;
             final overallSent = uploadedBeforeCurrent + sent;
             final now = DateTime.now();
             if (now.difference(lastUpdate).inMilliseconds < 250 &&
@@ -4793,7 +5021,7 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         );
         uploadedBeforeCurrent += picked.sizeBytes;
       }
-      if (!mounted) return;
+      if (!_isJoinedRoomCurrent(room)) return;
       _setJoinState(() {
         _joinTransfer = TransferProgress.complete(
           direction: TransferDirection.upload,
@@ -4805,11 +5033,16 @@ class _DropHomeScreenState extends State<DropHomeScreen>
       });
       await _loadJoinedFiles();
     } catch (error) {
-      if (mounted) {
+      if (_isJoinedRoomCurrent(room)) {
         _setJoinState(() => _joinTransfer = null);
-        _snack('Could not upload files: ${userErrorText(error)}');
+        _snack(
+          error is TransferCancelledException
+              ? 'Upload cancelled'
+              : 'Could not upload files: ${userErrorText(error)}',
+        );
       }
     } finally {
+      if (identical(_joinTransferCancel, cancel)) _joinTransferCancel = null;
       await _nativeFilePickerService.discard(pickedFiles);
     }
   }

@@ -214,6 +214,14 @@ class _GatewayLoginScreenState extends State<GatewayLoginScreen> {
                   : null,
             ),
           ],
+          if (!widget.auth.awaitingWebCallback.value &&
+              !widget.auth.isAuthenticating.value &&
+              (isDesktop || widget.auth.error.value != null))
+            TextButton.icon(
+              onPressed: widget.auth.signInFromClipboard,
+              icon: const Icon(Icons.content_paste_go_outlined),
+              label: const Text('Paste token from clipboard'),
+            ),
           const SizedBox(height: 20),
           ValueListenableBuilder<String?>(
             valueListenable: widget.auth.error,

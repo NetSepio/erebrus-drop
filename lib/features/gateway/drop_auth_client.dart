@@ -193,6 +193,19 @@ class DropAuthClient {
     return _identitySession(map);
   }
 
+  /// `POST /api/v2/auth/app-codes/exchange` — redeem the one-time code from
+  /// the browser sign-in with its PKCE verifier for a session.
+  Future<DropAuthSession> exchangeAppCode({
+    required String code,
+    required String codeVerifier,
+  }) async {
+    final map = await GatewayHttp.postJson(
+      GatewayHttp.apiUri(_base, path: '/api/v2/auth/app-codes/exchange'),
+      {'code': code, 'code_verifier': codeVerifier},
+    );
+    return _identitySession(map);
+  }
+
   DropAuthSession _identitySession(Map<String, dynamic> map) =>
       DropAuthSession.fromJson(map);
 

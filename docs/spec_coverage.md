@@ -45,7 +45,7 @@ Current app version: `1.1.1+12`
 - Local IP selection prefers active Wi-Fi/LAN addresses and de-prioritizes carrier/VPN/CGNAT-looking addresses.
 - Android and iOS publish active rooms through mDNS/DNS-SD as `_erebrusdrop._tcp`.
 - Android and iOS discover nearby rooms through mDNS/DNS-SD on the local network.
-- Server-to-server transfer APIs can pull files from a joined room into the current live room and push local room files to another room.
+- The host app can pull a file from a joined room into its own live room. Guests cannot ask the host to fetch or push files.
 
 ## Files added for next spec phases
 
