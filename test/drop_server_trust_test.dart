@@ -203,11 +203,27 @@ void main() {
   group('DR-03 streaming and inline content', () {
     test('media-only rooms list and stream media, nothing else', () async {
       await start(permission: RoomPermission.mediaStreamingOnly);
+      const formats = {
+        'song.FLAC': 'audio/flac',
+        'song.opus': 'audio/ogg',
+        'film.mkv': 'video/x-matroska',
+      };
+      for (final name in formats.keys) {
+        await File('${root.path}/$name').writeAsString('media');
+      }
       final listing = await _send('GET', '$baseUrl/api/files?path=%2F');
       final names = ((jsonDecode(listing.body) as Map)['items'] as List)
           .map((item) => (item as Map)['name'])
           .toList();
-      expect(names, unorderedEquals(['Albums', 'song.mp3']));
+      expect(names, unorderedEquals(['Albums', 'song.mp3', ...formats.keys]));
+      for (final entry in formats.entries) {
+        final result = await _send(
+          'GET',
+          '$baseUrl/api/files/${_id('/${entry.key}')}/stream',
+        );
+        expect(result.status, HttpStatus.ok);
+        expect(result.headers.contentType?.mimeType, entry.value);
+      }
 
       final song = await _send(
         'GET',

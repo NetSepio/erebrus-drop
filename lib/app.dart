@@ -4603,6 +4603,13 @@ class _DropHomeScreenState extends State<DropHomeScreen>
         return 'video/x-m4v';
       case 'webm':
         return 'video/webm';
+      case 'flac':
+        return 'audio/flac';
+      case 'opus':
+      case 'ogg':
+        return 'audio/ogg';
+      case 'mkv':
+        return 'video/x-matroska';
       case 'mp3':
         return 'audio/mpeg';
       case 'm4a':
